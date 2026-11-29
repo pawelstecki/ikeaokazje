@@ -1949,6 +1949,81 @@ class TestCheckIntervalDefaultAndOverride(unittest.TestCase):
         self.assertIn("OK", result.stdout)
 
 
+class TestAtomicWriteJson(unittest.TestCase):
+    """atomic_write_json() - wspolny zapis plikow stanu (dynamic, seen,
+    last_matches, offset Telegrama)."""
+
+    def setUp(self):
+        self._dir = tempfile.mkdtemp(prefix="ikea_okazje_atomic_")
+        self.path = os.path.join(self._dir, "stan.json")
+
+    def test_writes_readable_utf8_json_with_trailing_newline(self):
+        ik.atomic_write_json(self.path, {"sklep": "Wrocław", "n": [1, 2]})
+        with open(self.path, encoding="utf-8") as f:
+            raw = f.read()
+        self.assertIn("Wrocław", raw)  # ensure_ascii=False
+        self.assertTrue(raw.endswith("\n"))
+        self.assertEqual(json.loads(raw), {"sklep": "Wrocław", "n": [1, 2]})
+
+    def test_leaves_no_tmp_file_after_success(self):
+        ik.atomic_write_json(self.path, {"a": 1})
+        self.assertEqual(os.listdir(self._dir), ["stan.json"])
+
+    def test_overwrites_existing_file(self):
+        ik.atomic_write_json(self.path, {"a": 1})
+        ik.atomic_write_json(self.path, {"a": 2})
+        with open(self.path, encoding="utf-8") as f:
+            self.assertEqual(json.load(f), {"a": 2})
+
+    def test_syncs_to_disk_before_replacing(self):
+        calls = []
+        real_fsync, real_replace = os.fsync, os.replace
+        with mock.patch.object(ik.os, "fsync", side_effect=lambda fd: (calls.append("fsync"), real_fsync(fd))[1]), \
+             mock.patch.object(ik.os, "replace", side_effect=lambda a, b: (calls.append("replace"), real_replace(a, b))[1]):
+            ik.atomic_write_json(self.path, {"a": 1})
+        self.assertEqual(calls, ["fsync", "replace"])
+
+    def test_serialization_error_keeps_previous_file_intact(self):
+        ik.atomic_write_json(self.path, {"a": 1})
+        with self.assertRaises(TypeError):
+            ik.atomic_write_json(self.path, {"a": object()})
+        with open(self.path, encoding="utf-8") as f:
+            self.assertEqual(json.load(f), {"a": 1})
+
+    def test_all_state_writers_use_it(self):
+        paths = {
+            "dynamic": (ik, "DYNAMIC_STATE_FILE", lambda: ik.save_dynamic_state({"x": 1})),
+            "seen": (ik, "STATE_FILE", lambda: ik.save_seen_state({"u1"}, {"u2": ["email"]})),
+            "matches": (ik, "LAST_MATCHES_FILE", lambda: ik.save_last_matches([], [], 1.0)),
+            "offset": (ik, "TELEGRAM_OFFSET_FILE", lambda: ik.save_telegram_offset(7)),
+        }
+        for name, (module, attr, write) in paths.items():
+            with self.subTest(writer=name):
+                target = os.path.join(self._dir, f"{name}.json")
+                with mock.patch.object(module, attr, target), \
+                     mock.patch.object(ik, "atomic_write_json", wraps=ik.atomic_write_json) as spy:
+                    write()
+                spy.assert_called_once()
+                self.assertEqual(spy.call_args.args[0], target)
+                self.assertEqual(os.listdir(self._dir).count(f"{name}.json.tmp"), 0)
+                self.assertTrue(os.path.exists(target))
+
+    def test_telegram_offset_roundtrip(self):
+        offset_path = os.path.join(self._dir, "offset.json")
+        with mock.patch.object(ik, "TELEGRAM_OFFSET_FILE", offset_path):
+            self.assertEqual(ik.load_telegram_offset(), 0)
+            ik.save_telegram_offset(12345)
+            self.assertEqual(ik.load_telegram_offset(), 12345)
+
+    def test_telegram_offset_reads_old_compact_format(self):
+        # Pliki zapisane przed ta zmiana: {"offset": N} w jednej linii.
+        offset_path = os.path.join(self._dir, "offset.json")
+        with open(offset_path, "w", encoding="utf-8") as f:
+            f.write('{"offset": 99}')
+        with mock.patch.object(ik, "TELEGRAM_OFFSET_FILE", offset_path):
+            self.assertEqual(ik.load_telegram_offset(), 99)
+
+
 class TestHttpSession(unittest.TestCase):
     """Sesja HTTP curl_cffi (impersonate + naglowki) i pobieranie stron przez
     nia - bez zadnych prawdziwych requestow sieciowych."""

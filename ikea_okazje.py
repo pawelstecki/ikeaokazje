@@ -826,14 +826,21 @@ def record_check_started(now=None) -> None:
         log(f"Blad zapisu czasu startu sprawdzenia: {exception_text(exc)}", to_stderr=True)
 
 
-def save_dynamic_state(state: dict) -> None:
-    tmp_path = DYNAMIC_STATE_FILE + ".tmp"
+def atomic_write_json(path: str, data) -> None:
+    """Zapisuje data jako JSON atomowo: najpierw plik .tmp (z fsync), potem
+    os.replace(), wiec czytelnik widzi stary albo nowy plik w calosci, a
+    nagla utrata zasilania nie zostawia polowy zapisu."""
+    tmp_path = path + ".tmp"
     with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(state, f, ensure_ascii=False, indent=2)
+        json.dump(data, f, ensure_ascii=False, indent=2)
         f.write("\n")
         f.flush()
         os.fsync(f.fileno())
-    os.replace(tmp_path, DYNAMIC_STATE_FILE)
+    os.replace(tmp_path, path)
+
+
+def save_dynamic_state(state: dict) -> None:
+    atomic_write_json(DYNAMIC_STATE_FILE, state)
 
 
 def compile_whole_word_patterns(normalized_terms) -> list:
@@ -1382,20 +1389,14 @@ def save_seen_state(seen: set, pending: dict) -> None:
 
 
 def _write_seen_state(seen: set, pending: dict) -> None:
-    """Atomowy zapis (plik .tmp + os.replace); pusty pending jest pomijany."""
-    tmp_path = STATE_FILE + ".tmp"
+    """Atomowy zapis (patrz atomic_write_json()); pusty pending jest pomijany."""
     payload = {"seen": sorted(seen)}
     if pending:
         payload["pending"] = {
             uuid: sorted(channels)
             for uuid, channels in pending.items()
         }
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2)
-        f.write("\n")
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp_path, STATE_FILE)
+    atomic_write_json(STATE_FILE, payload)
 
 
 # Pola oferty w LAST_MATCHES_FILE - tylko to, czego potrzebuje /oferty.
@@ -1415,13 +1416,7 @@ def save_last_matches(matching_offers: list, incomplete_store_ids, checked_at: f
         "incomplete_store_ids": [str(store_id) for store_id in incomplete_store_ids],
         "offers": [{field: offer.get(field) for field in fields} for offer in matching_offers],
     }
-    tmp_path = LAST_MATCHES_FILE + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2)
-        f.write("\n")
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp_path, LAST_MATCHES_FILE)
+    atomic_write_json(LAST_MATCHES_FILE, payload)
 
 
 def _sanitize_last_match_offer(raw: dict) -> dict:
@@ -2308,10 +2303,7 @@ def load_telegram_offset() -> int:
 
 
 def save_telegram_offset(offset: int) -> None:
-    tmp_path = TELEGRAM_OFFSET_FILE + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump({"offset": offset}, f)
-    os.replace(tmp_path, TELEGRAM_OFFSET_FILE)
+    atomic_write_json(TELEGRAM_OFFSET_FILE, {"offset": offset})
 
 
 def telegram_get_updates(offset: int, timeout: int = 0) -> list:
