@@ -1949,87 +1949,172 @@ class TestCheckIntervalDefaultAndOverride(unittest.TestCase):
         self.assertIn("OK", result.stdout)
 
 
-class TestClientProfileSelection(unittest.TestCase):
-    """Wybor spojnego profilu klienta (impersonate + User-Agent/sec-ch-ua) -
-    bez zadnych prawdziwych requestow sieciowych."""
+class TestHttpSession(unittest.TestCase):
+    """Sesja HTTP curl_cffi (impersonate + naglowki) i pobieranie stron przez
+    nia - bez zadnych prawdziwych requestow sieciowych."""
 
-    def setUp(self):
-        self._orig_profile = ik.CURRENT_CLIENT_PROFILE
+    @staticmethod
+    def _response(status_code=200, payload=None, headers=None, text=""):
+        return mock.Mock(
+            status_code=status_code,
+            json=lambda: payload if payload is not None else {"content": [], "last": True},
+            headers=headers or {},
+            text=text,
+        )
 
-    def tearDown(self):
-        ik.CURRENT_CLIENT_PROFILE = self._orig_profile
+    @staticmethod
+    def _context_session():
+        session = mock.MagicMock()
+        session.__enter__.return_value = session
+        return session
 
-    def test_choose_client_profile_returns_one_of_known_profiles(self):
-        profile = ik.choose_client_profile()
-        self.assertIn(profile, ik.CLIENT_PROFILES)
+    def test_new_http_session_uses_chrome_alias_and_request_headers(self):
+        with mock.patch.object(ik.requests, "Session") as mock_session:
+            session = ik.new_http_session()
+        mock_session.assert_called_once_with(
+            impersonate="chrome", headers=ik.REQUEST_HEADERS
+        )
+        self.assertIs(session, mock_session.return_value)
 
-    def test_choose_client_profile_uses_random_choice(self):
-        with mock.patch.object(ik.random, "choice", return_value=ik.CLIENT_PROFILES[0]) as mock_choice:
-            profile = ik.choose_client_profile()
-        mock_choice.assert_called_once_with(ik.CLIENT_PROFILES)
-        self.assertEqual(profile, ik.CLIENT_PROFILES[0])
+    def test_request_headers_leave_browser_identity_to_curl_cffi(self):
+        # user-agent i sec-ch-ua* ustawia curl_cffi zgodnie z fingerprintem TLS;
+        # reczny zestaw rozjechalby sie z nim po aktualizacji biblioteki.
+        names = {name.lower() for name in ik.REQUEST_HEADERS}
+        self.assertNotIn("user-agent", names)
+        self.assertFalse([name for name in names if name.startswith("sec-ch-ua")])
+        self.assertIn("accept-language", names)
+        self.assertEqual(ik.REQUEST_HEADERS["sec-fetch-mode"], "cors")
 
-    def test_get_active_client_profile_sets_and_reuses_profile(self):
-        ik.CURRENT_CLIENT_PROFILE = None
-        with mock.patch.object(ik, "choose_client_profile", return_value=ik.CLIENT_PROFILES[1]) as mock_choose:
-            first = ik.get_active_client_profile()
-            second = ik.get_active_client_profile()
-        mock_choose.assert_called_once()  # tylko raz - druga wywolanie reuzywa CURRENT_CLIENT_PROFILE
-        self.assertIs(first, second)
-        self.assertEqual(first, ik.CLIENT_PROFILES[1])
+    def test_fetch_page_uses_current_session_without_per_request_impersonation(self):
+        session = mock.Mock()
+        session.get.return_value = self._response(payload={"content": [], "last": True})
+        with mock.patch.object(ik, "CURRENT_HTTP_SESSION", session):
+            data = ik.fetch_page_with_retry("294", 3)
+        self.assertEqual(data, {"content": [], "last": True})
+        session.get.assert_called_once()
+        args, kwargs = session.get.call_args
+        self.assertEqual(args, (ik.API_URL,))
+        self.assertEqual(kwargs["params"]["storeIds"], "294")
+        self.assertEqual(kwargs["params"]["page"], "3")
+        self.assertEqual(kwargs["timeout"], ik.REQUEST_TIMEOUT)
+        # Impersonacja i naglowki sa ustawione raz, na sesji.
+        self.assertNotIn("impersonate", kwargs)
+        self.assertNotIn("headers", kwargs)
 
-    def test_headers_match_profile_user_agent_and_sec_ch_ua(self):
-        for profile in ik.CLIENT_PROFILES:
-            headers = ik.build_headers_for_profile(profile)
-            self.assertEqual(headers["user-agent"], profile.user_agent)
-            self.assertEqual(headers["sec-ch-ua"], profile.sec_ch_ua)
-            # Wersja Chrome w user-agent musi zgadzac sie z wersja w impersonate=
-            chrome_version = profile.impersonate.replace("chrome", "")
-            self.assertIn(f"Chrome/{chrome_version}.", profile.user_agent)
+    def test_fetch_page_without_session_raises_clear_error(self):
+        with mock.patch.object(ik, "CURRENT_HTTP_SESSION", None):
+            with self.assertRaises(RuntimeError) as ctx:
+                ik.fetch_page_with_retry("294", 0)
+        self.assertIn("sesji HTTP", str(ctx.exception))
 
-    def test_all_profiles_are_supported_by_minimum_curl_cffi_version(self):
-        # requirements.txt wymaga curl_cffi>=0.7.0 - profile musza byc
-        # ograniczone do wersji Chrome wspieranych juz w tej minimalnej
-        # wersji (chrome120/123/124), patrz komentarz przy CLIENT_PROFILES.
-        supported_in_0_7_0 = {"chrome120", "chrome123", "chrome124"}
-        used = {p.impersonate for p in ik.CLIENT_PROFILES}
-        self.assertTrue(used.issubset(supported_in_0_7_0))
+    def test_fetch_page_blocking_status_is_not_retried(self):
+        for status in (403, 429):
+            with self.subTest(status=status):
+                session = mock.Mock()
+                session.get.return_value = self._response(
+                    status_code=status, headers={"retry-after": "120"}, text="blocked"
+                )
+                with mock.patch.object(ik, "CURRENT_HTTP_SESSION", session), \
+                     mock.patch.object(ik.time, "sleep") as sleep:
+                    with self.assertRaises(ik.BlockedByServerError) as ctx:
+                        ik.fetch_page_with_retry("294", 0)
+                self.assertEqual(ctx.exception.status_code, status)
+                self.assertEqual(ctx.exception.retry_after_seconds, 120.0)
+                self.assertEqual(session.get.call_count, 1)
+                sleep.assert_not_called()
 
-    def test_profile_is_a_frozen_dataclass_instance(self):
-        # BrowserProfile - model oparty o obiekt/dane, nie o luzny slownik
-        # (patrz README/scalenie anti_detection.py) - niezmienny (frozen).
-        profile = ik.CLIENT_PROFILES[0]
-        self.assertIsInstance(profile, ik.BrowserProfile)
-        with self.assertRaises(Exception):
-            profile.impersonate = "chrome999"
+    def test_fetch_page_retries_transient_5xx_on_same_session(self):
+        session = mock.Mock()
+        session.get.side_effect = [
+            self._response(status_code=503),
+            self._response(status_code=502),
+            self._response(payload={"content": [], "last": True}),
+        ]
+        with mock.patch.object(ik, "CURRENT_HTTP_SESSION", session), \
+             mock.patch.object(ik.time, "sleep"):
+            data = ik.fetch_page_with_retry("294", 0)
+        self.assertEqual(data, {"content": [], "last": True})
+        self.assertEqual(session.get.call_count, 3)
 
-    def test_fetch_page_with_retry_uses_single_profile_across_calls_in_one_cycle(self):
-        # Wewnatrz jednego cyklu (CURRENT_CLIENT_PROFILE juz ustawiony) kazde
-        # wywolanie fetch_page_with_retry() musi uzyc TEGO SAMEGO profilu -
-        # bez zadnego prawdziwego requestu sieciowego (requests.get zmockowane).
-        ik.CURRENT_CLIENT_PROFILE = ik.CLIENT_PROFILES[2]
-        fake_resp = mock.Mock(status_code=200, json=lambda: {"content": [], "last": True})
-        seen_impersonate = []
-        seen_user_agents = []
+    def test_fetch_page_retries_connection_errors_then_gives_up(self):
+        session = mock.Mock()
+        session.get.side_effect = OSError("connection reset")
+        with mock.patch.object(ik, "CURRENT_HTTP_SESSION", session), \
+             mock.patch.object(ik.time, "sleep"):
+            with self.assertRaises(RuntimeError) as ctx:
+                ik.fetch_page_with_retry("294", 0)
+        self.assertEqual(session.get.call_count, ik.MAX_RETRIES + 1)
+        self.assertIn("connection reset", str(ctx.exception))
 
-        def fake_get(*args, **kwargs):
-            seen_impersonate.append(kwargs.get("impersonate"))
-            seen_user_agents.append(kwargs.get("headers", {}).get("user-agent"))
-            return fake_resp
+    def test_fetch_page_other_status_fails_without_retry(self):
+        session = mock.Mock()
+        session.get.return_value = self._response(status_code=404, text="nie ma")
+        with mock.patch.object(ik, "CURRENT_HTTP_SESSION", session):
+            with self.assertRaises(RuntimeError):
+                ik.fetch_page_with_retry("294", 0)
+        self.assertEqual(session.get.call_count, 1)
 
-        with mock.patch.object(ik.requests, "get", side_effect=fake_get):
-            ik.fetch_page_with_retry("294", 0)
-            ik.fetch_page_with_retry("294", 1)
-            ik.fetch_page_with_retry("1224", 0)
+    def test_fetch_all_offers_shares_one_session_across_stores_and_closes_it(self):
+        sessions_seen = []
 
-        self.assertEqual(len(set(seen_impersonate)), 1)
-        self.assertEqual(len(set(seen_user_agents)), 1)
-        self.assertEqual(seen_impersonate[0], "chrome124")
+        def fake_fetch(store_id):
+            sessions_seen.append(ik.CURRENT_HTTP_SESSION)
+            return [{"title": store_id}]
 
-    def test_get_active_client_profile_type(self):
-        ik.CURRENT_CLIENT_PROFILE = None
-        profile = ik.get_active_client_profile()
-        self.assertIsInstance(profile, ik.BrowserProfile)
+        fake_session = self._context_session()
+        with mock.patch.object(ik, "STORE_IDS", ["100", "200", "300"]), \
+             mock.patch.object(ik, "new_http_session", return_value=fake_session) as new_session, \
+             mock.patch.object(ik, "fetch_store_offers", side_effect=fake_fetch), \
+             mock.patch.object(ik.time, "sleep"):
+            content, store_errors = ik.fetch_all_offers()
+
+        new_session.assert_called_once()
+        self.assertEqual(sessions_seen, [fake_session] * 3)
+        self.assertEqual(len(content), 3)
+        self.assertEqual(store_errors, {})
+        fake_session.__exit__.assert_called_once()
+        self.assertIsNone(ik.CURRENT_HTTP_SESSION)
+
+    def test_fetch_all_offers_closes_session_when_a_store_fails(self):
+        fake_session = self._context_session()
+        with mock.patch.object(ik, "STORE_IDS", ["100", "200"]), \
+             mock.patch.object(ik, "new_http_session", return_value=fake_session), \
+             mock.patch.object(ik, "fetch_store_offers", side_effect=RuntimeError("boom")), \
+             mock.patch.object(ik.time, "sleep"):
+            content, store_errors = ik.fetch_all_offers()
+        self.assertEqual(content, [])
+        self.assertEqual(set(store_errors), {"100", "200"})
+        fake_session.__exit__.assert_called_once()
+        self.assertIsNone(ik.CURRENT_HTTP_SESSION)
+
+    def test_fetch_all_offers_clears_session_on_unexpected_exit(self):
+        # KeyboardInterrupt (Ctrl+C w trybie reczny) nie moze zostawic
+        # zamknietej sesji w CURRENT_HTTP_SESSION.
+        fake_session = self._context_session()
+        with mock.patch.object(ik, "STORE_IDS", ["100"]), \
+             mock.patch.object(ik, "new_http_session", return_value=fake_session), \
+             mock.patch.object(ik, "fetch_store_offers", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                ik.fetch_all_offers()
+        fake_session.__exit__.assert_called_once()
+        self.assertIsNone(ik.CURRENT_HTTP_SESSION)
+
+    def test_each_fetch_all_offers_call_gets_a_fresh_session(self):
+        # Cookies z odrzuconego zapytania nie moga przechodzic do kolejnego cyklu.
+        created = []
+
+        def factory():
+            session = self._context_session()
+            created.append(session)
+            return session
+
+        with mock.patch.object(ik, "STORE_IDS", ["100"]), \
+             mock.patch.object(ik, "new_http_session", side_effect=factory), \
+             mock.patch.object(ik, "fetch_store_offers", return_value=[]):
+            ik.fetch_all_offers()
+            ik.fetch_all_offers()
+        self.assertEqual(len(created), 2)
+        self.assertIsNot(created[0], created[1])
 
 
 class TestAccessNotificationState(unittest.TestCase):
@@ -3035,7 +3120,7 @@ class TestBackoffAfterBlocking(unittest.TestCase):
         fake_resp = mock.Mock(status_code=429, text="rate limited")
         fake_resp.headers = {"retry-after": "120"}
 
-        with mock.patch.object(ik.requests, "get", return_value=fake_resp), \
+        with mock.patch.object(ik, "CURRENT_HTTP_SESSION", mock.Mock(get=mock.Mock(return_value=fake_resp))), \
              mock.patch.object(ik.time, "sleep"):
             with self.assertRaises(ik.BlockedByServerError) as ctx:
                 ik.fetch_page_with_retry("294", 0)
@@ -3047,7 +3132,7 @@ class TestBackoffAfterBlocking(unittest.TestCase):
         fake_resp = mock.Mock(status_code=429, text="rate limited")
         fake_resp.headers = {"retry-after": "not-a-number"}
 
-        with mock.patch.object(ik.requests, "get", return_value=fake_resp), \
+        with mock.patch.object(ik, "CURRENT_HTTP_SESSION", mock.Mock(get=mock.Mock(return_value=fake_resp))), \
              mock.patch.object(ik.time, "sleep"):
             with self.assertRaises(ik.BlockedByServerError) as ctx:
                 ik.fetch_page_with_retry("294", 0)
@@ -3058,7 +3143,7 @@ class TestBackoffAfterBlocking(unittest.TestCase):
         fake_resp = mock.Mock(status_code=403, text="blocked")
         fake_resp.headers = {}
 
-        with mock.patch.object(ik.requests, "get", return_value=fake_resp), \
+        with mock.patch.object(ik, "CURRENT_HTTP_SESSION", mock.Mock(get=mock.Mock(return_value=fake_resp))), \
              mock.patch.object(ik.time, "sleep"):
             with self.assertRaises(ik.BlockedByServerError) as ctx:
                 ik.fetch_page_with_retry("294", 0)
@@ -3077,7 +3162,7 @@ class TestBackoffAfterBlocking(unittest.TestCase):
             call_count["n"] += 1
             return fake_resp
 
-        with mock.patch.object(ik.requests, "get", side_effect=fake_get), \
+        with mock.patch.object(ik, "CURRENT_HTTP_SESSION", mock.Mock(get=mock.Mock(side_effect=fake_get))), \
              mock.patch.object(ik.time, "sleep"):
             with self.assertRaises(ik.BlockedByServerError) as ctx:
                 ik.fetch_page_with_retry("294", 0)

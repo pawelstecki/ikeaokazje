@@ -13,8 +13,12 @@ tylko zautomatyzować sporadyczne sprawdzanie strony, które i tak
 robiłbyś ręcznie.
 
 Endpoint jest chroniony fingerprintem TLS (Cloudflare/Akamai), nie tylko
-nagłówkami, więc skrypt używa `curl_cffi` z `impersonate=` zgodnym z
-wysyłanym `User-Agent`/`sec-ch-ua` (patrz `CLIENT_PROFILES` w kodzie).
+nagłówkami, więc skrypt używa `curl_cffi` z `impersonate="chrome"` (alias
+na najnowszy profil Chrome w zainstalowanej wersji biblioteki). Biblioteka
+sama ustawia wtedy `User-Agent` i `sec-ch-ua` zgodne z fingerprintem, więc
+po `pip install -U curl_cffi` skrypt przechodzi na nowszego Chrome bez zmian
+w kodzie. Wszystkie zapytania jednego sprawdzenia idą jedną sesją (jedno
+połączenie i wspólne cookies); kolejne sprawdzenie zaczyna z nową sesją.
 
 ## Instalacja
 
@@ -539,10 +543,11 @@ poprawce uruchom `sudo systemctl restart ikea-okazje`.
 uruchomienie działają równocześnie - wybierz jeden mechanizm i sprawdź,
 że wszystkie używają tego samego pliku blokady `flock`.
 
-**403/429.** Sprawdź zgodność wersji Chrome między `impersonate` a
-`User-Agent`/`sec-ch-ua` w każdym profilu `CLIENT_PROFILES`. Poza tym to
-zamierzone zachowanie (patrz "Zachowanie przy HTTP 403/429" wyżej) -
-skrypt nie próbuje tego obchodzić, tylko odczekuje backoff/`Retry-After`.
+**403/429.** Zaktualizuj `curl_cffi` (`python3 -m pip install -U curl_cffi`),
+bo alias `chrome` wybiera najnowszy profil dostępny w zainstalowanej wersji.
+Poza tym to zamierzone zachowanie (patrz "Zachowanie przy HTTP 403/429"
+wyżej) - skrypt nie próbuje tego obchodzić, tylko odczekuje
+backoff/`Retry-After`.
 
 **`Size must be less than or equal to 64`.** `PAGE_SIZE` już jest `64` -
 to błąd API niezależny od tego ustawienia.

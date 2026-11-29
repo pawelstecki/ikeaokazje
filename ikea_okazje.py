@@ -118,62 +118,25 @@ BACKOFF_BASE_SECONDS = 60.0
 BACKOFF_CAP_SECONDS = 1800.0
 BACKOFF_JITTER_PERCENT = 20
 
-# Naglowki niezalezne od profilu klienta. user-agent i sec-ch-ua dochodza z
-# BrowserProfile, zeby zgadzaly sie z impersonacja TLS curl_cffi.
-BASE_HEADERS = {
+# "chrome" to alias curl_cffi na NAJNOWSZY profil Chrome w zainstalowanej
+# wersji biblioteki (dziala od 0.7.0). Biblioteka sama ustawia wtedy
+# user-agent i sec-ch-ua* zgodne z fingerprintem TLS, wiec nie wpisujemy ich
+# recznie - reczny zestaw rozjezdzalby sie z fingerprintem po aktualizacji.
+IMPERSONATE_TARGET = "chrome"
+
+# Naglowki zapytania XHR do API, nadpisujace domyslne naglowki nawigacji
+# przegladarki. Celowo bez user-agent i sec-ch-ua* (patrz wyzej).
+REQUEST_HEADERS = {
     "accept": "application/json, text/plain, */*",
     "accept-language": "pl-PL,pl;q=0.8",
     "origin": "https://www.ikea.com",
     "priority": "u=1, i",
     "referer": "https://www.ikea.com/",
-    "sec-ch-ua-mobile": "?0",
-    "sec-ch-ua-platform": '"Windows"',
     "sec-fetch-dest": "empty",
     "sec-fetch-mode": "cors",
     "sec-fetch-site": "same-site",
     "sec-gpc": "1",
 }
-
-# Niezmienny profil klienta: impersonate curl_cffi + zgodne User-Agent/sec-ch-ua.
-@dataclass(frozen=True)
-class BrowserProfile:
-    impersonate: str
-    user_agent: str
-    sec_ch_ua: str
-
-
-# Tylko profile wspierane przez kazda wersje curl_cffi od minimalnej z
-# requirements.txt (>=0.7.0). Nowszy profil wymaga podniesienia tej granicy.
-CLIENT_PROFILES: tuple[BrowserProfile, ...] = (
-    BrowserProfile(
-        impersonate="chrome120",
-        user_agent=(
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-            "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-        ),
-        sec_ch_ua='"Chromium";v="120", "Not_A Brand";v="8", "Google Chrome";v="120"',
-    ),
-    BrowserProfile(
-        impersonate="chrome123",
-        user_agent=(
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-            "(KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36"
-        ),
-        sec_ch_ua='"Google Chrome";v="123", "Not(A:Brand";v="24", "Chromium";v="123"',
-    ),
-    BrowserProfile(
-        impersonate="chrome124",
-        user_agent=(
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-            "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-        ),
-        sec_ch_ua='"Chromium";v="124", "Not?A_Brand";v="24", "Google Chrome";v="124"',
-    ),
-)
-
-# Profil wybrany na biezacy cykl (run_ikea_check_cycle()) - wszystkie
-# zapytania cyklu uzywaja tych samych naglowkow i fingerprintu TLS.
-CURRENT_CLIENT_PROFILE: "BrowserProfile | None" = None
 
 
 # Trwaly stan globalnego backoffu po 403/429 (klucz "blocking_backoff").
@@ -1028,27 +991,19 @@ def store_display_name(store_id) -> str:
     return name
 
 
-# ---------------- SPOJNY PROFIL KLIENTA (impersonate + naglowki) ----------------
+# ---------------- SESJA HTTP (impersonate + naglowki) ----------------
 
-def choose_client_profile() -> BrowserProfile:
-    """Losuje profil klienta; wolane raz na cykl, nigdy miedzy zapytaniami."""
-    return random.choice(CLIENT_PROFILES)
-
-
-def get_active_client_profile() -> BrowserProfile:
-    """Profil biezacego cyklu; wywolane poza cyklem losuje i zapamietuje."""
-    global CURRENT_CLIENT_PROFILE
-    if CURRENT_CLIENT_PROFILE is None:
-        CURRENT_CLIENT_PROFILE = choose_client_profile()
-    return CURRENT_CLIENT_PROFILE
+# Sesja biezacego sprawdzenia - ustawia ja i zamyka fetch_all_offers().
+CURRENT_HTTP_SESSION = None
 
 
-def build_headers_for_profile(profile: BrowserProfile) -> dict:
-    """BASE_HEADERS + user-agent/sec-ch-ua zgodne z profilem (i jego TLS)."""
-    headers = dict(BASE_HEADERS)
-    headers["user-agent"] = profile.user_agent
-    headers["sec-ch-ua"] = profile.sec_ch_ua
-    return headers
+def new_http_session():
+    """Nowa sesja curl_cffi z impersonacja Chrome i naglowkami zapytania.
+    Wszystkie strony wszystkich sklepow jednego cyklu ida jedna sesja: jedno
+    polaczenie TLS i wspolne cookies, jak w przegladarce. Kazdy cykl dostaje
+    nowa sesje, wiec cookies z odrzuconego zapytania nie przechodza do
+    nastepnego cyklu."""
+    return requests.Session(impersonate=IMPERSONATE_TARGET, headers=REQUEST_HEADERS)
 
 
 # ---------------- IKEA API ----------------
@@ -1110,25 +1065,25 @@ def parse_retry_after_header(raw_value) -> "float | None":
 
 
 def fetch_page_with_retry(store_id: str, page: int) -> dict:
+    """Jedna strona ofert sklepu przez sesje biezacego cyklu (patrz
+    fetch_all_offers() i new_http_session())."""
+    session = CURRENT_HTTP_SESSION
+    if session is None:
+        raise RuntimeError(
+            "Brak sesji HTTP - fetch_page_with_retry() dziala tylko w ramach "
+            "fetch_all_offers()."
+        )
     params = {
         "languageCode": "pl",
         "size": PAGE_SIZE,
         "storeIds": store_id,
         "page": str(page),
     }
-    profile = get_active_client_profile()
-    headers = build_headers_for_profile(profile)
 
     last_error = None
     for attempt in range(MAX_RETRIES + 1):
         try:
-            resp = requests.get(
-                API_URL,
-                headers=headers,
-                params=params,
-                timeout=REQUEST_TIMEOUT,
-                impersonate=profile.impersonate,
-            )
+            resp = session.get(API_URL, params=params, timeout=REQUEST_TIMEOUT)
         except Exception as exc:
             last_error = exc
         else:
@@ -1227,16 +1182,22 @@ def fetch_all_offers() -> tuple:
     """Pobiera oferty ze wszystkich STORE_IDS; blad jednego sklepu nie
     przerywa cyklu. Zwraca (content, store_errors), gdzie store_errors to
     {store_id: wyjatek} - oryginalne wyjatki, zeby rozpoznac 403/429."""
+    global CURRENT_HTTP_SESSION
     all_content = []
     store_errors = {}
-    for i, store_id in enumerate(STORE_IDS):
+    with new_http_session() as session:
+        CURRENT_HTTP_SESSION = session
         try:
-            all_content.extend(fetch_store_offers(store_id))
-        except Exception as exc:
-            log(f"Blad pobierania sklepu {store_id}: {exc}", to_stderr=True)
-            store_errors[store_id] = exc
-        if i < len(STORE_IDS) - 1:
-            time.sleep(random.uniform(*STORE_JITTER_RANGE))
+            for i, store_id in enumerate(STORE_IDS):
+                try:
+                    all_content.extend(fetch_store_offers(store_id))
+                except Exception as exc:
+                    log(f"Blad pobierania sklepu {store_id}: {exc}", to_stderr=True)
+                    store_errors[store_id] = exc
+                if i < len(STORE_IDS) - 1:
+                    time.sleep(random.uniform(*STORE_JITTER_RANGE))
+        finally:
+            CURRENT_HTTP_SESSION = None
     return all_content, store_errors
 
 
@@ -2980,10 +2941,6 @@ def _run_check_cycle() -> tuple:
         )
         summary["skip_reason"] = "brak slow kluczowych i numerow artykulow"
         return 0, CYCLE_SKIPPED, None
-
-    # Jeden profil klienta na caly cykl (wszystkie strony i sklepy).
-    global CURRENT_CLIENT_PROFILE
-    CURRENT_CLIENT_PROFILE = choose_client_profile()
 
     if STORE_IDS:
         record_check_started()
