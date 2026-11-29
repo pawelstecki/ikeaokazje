@@ -307,6 +307,12 @@ kluczowych: `KEYWORDS_EXCLUDE` dalej działa na fragmentach (np. `front`
 wyklucza też „frontowy”), a numery artykułów porównywane są jak dotąd.
 `/status` pokazuje aktywny tryb.
 
+`KEYWORDS_EXCLUDE` odsiewa tylko trafienia po słowach kluczowych. Produkt
+dopasowany po numerze artykułu (`SEARCH_ARTICLE_NUMBERS`, `/numer`) dostaje
+powiadomienie także wtedy, gdy jego tytuł albo opis zawiera wykluczone
+słowo, bo numer wpisujesz celowo. Filtry `MIN_DISCOUNT_PERCENT` i
+`MAX_PRICE` obowiązują w obu przypadkach.
+
 Każde powiadomienie o ofercie zawiera cenę, rabat, stan produktu, numer
 artykułu, numer oferty i link do rezerwacji (jeśli oferta ma numer
 i skrypt zna slug sklepu - w przeciwnym razie zamiast linku dostajesz

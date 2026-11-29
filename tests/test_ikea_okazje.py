@@ -7670,6 +7670,42 @@ class TestMatchWholeWords(unittest.TestCase):
             self.assertTrue(ik.product_excluded(product))
             self.assertEqual(ik.flatten_matching_offers([product]), [])
 
+    def test_exclusions_do_not_apply_to_article_number_matches(self):
+        # Numer artykulu wpisuje sie swiadomie - czarna lista slow go nie blokuje.
+        self._terms("hem")
+        ik.SEARCH_ARTICLE_NUMBERS = ["90557419"]
+        product = {
+            "title": "KOMODA", "description": "front szuflady", "originalPrice": 200,
+            "articleNumbers": ["905.574.19"], "currency": "PLN", "storeId": "294",
+            "offers": [{"offerUuid": "u1", "offerNumber": "1", "price": 100}],
+        }
+        with mock.patch.object(ik, "NORMALIZED_EXCLUDE", ["front"]):
+            self.assertTrue(ik.product_excluded(product))
+            self.assertEqual(len(ik.flatten_matching_offers([product])), 1)
+
+    def test_exclusions_still_apply_when_article_number_does_not_match(self):
+        self._terms("stol")
+        ik.SEARCH_ARTICLE_NUMBERS = ["90557419"]
+        product = {
+            "title": "Stol", "description": "frontowy blat", "originalPrice": 200,
+            "articleNumbers": ["111.111.11"], "currency": "PLN", "storeId": "294",
+            "offers": [{"offerUuid": "u1", "offerNumber": "1", "price": 100}],
+        }
+        with mock.patch.object(ik, "NORMALIZED_EXCLUDE", ["front"]):
+            self.assertEqual(ik.flatten_matching_offers([product]), [])
+
+    def test_article_number_match_still_respects_price_filters(self):
+        self._terms("hem")
+        ik.SEARCH_ARTICLE_NUMBERS = ["90557419"]
+        product = {
+            "title": "KOMODA", "description": "front szuflady", "originalPrice": 200,
+            "articleNumbers": ["90557419"], "currency": "PLN", "storeId": "294",
+            "offers": [{"offerUuid": "u1", "offerNumber": "1", "price": 100}],
+        }
+        with mock.patch.object(ik, "NORMALIZED_EXCLUDE", ["front"]), \
+             mock.patch.object(ik, "MAX_PRICE", 50):
+            self.assertEqual(ik.flatten_matching_offers([product]), [])
+
     def test_patterns_recompiled_after_telegram_commands(self):
         self._terms("stol")
         with mock.patch.object(ik, "save_dynamic_state"):

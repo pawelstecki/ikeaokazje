@@ -1240,18 +1240,23 @@ def fetch_all_offers() -> tuple:
     return all_content, store_errors
 
 
-def product_matches(product: dict) -> bool:
+def product_matches_text(product: dict) -> bool:
+    """Dopasowanie po slowach kluczowych (tytul + opis)."""
     haystack = normalize_text(f"{product.get('title', '')} {product.get('description', '')}")
     if MATCH_WHOLE_WORDS:
-        text_match = any(pattern.search(haystack) for pattern in WHOLE_WORD_TERM_PATTERNS)
-    else:
-        text_match = any(term in haystack for term in NORMALIZED_TERMS)
+        return any(pattern.search(haystack) for pattern in WHOLE_WORD_TERM_PATTERNS)
+    return any(term in haystack for term in NORMALIZED_TERMS)
 
+
+def product_matches_article_number(product: dict) -> bool:
+    """Dopasowanie po numerze artykulu z SEARCH_ARTICLE_NUMBERS."""
     raw_article_numbers = product.get("articleNumbers") or []
     normalized_article_numbers = {normalize_article_number(an) for an in raw_article_numbers}
-    article_match = any(an in normalized_article_numbers for an in SEARCH_ARTICLE_NUMBERS)
+    return any(an in normalized_article_numbers for an in SEARCH_ARTICLE_NUMBERS)
 
-    return text_match or article_match
+
+def product_matches(product: dict) -> bool:
+    return product_matches_text(product) or product_matches_article_number(product)
 
 
 def product_excluded(product: dict) -> bool:
@@ -1293,10 +1298,11 @@ def calc_discount_percent(price, original_price):
 def flatten_matching_offers(content: list) -> list:
     result = []
     for product in content:
-        if product_excluded(product):
-            continue
-        if not product_matches(product):
-            continue
+        # Numer artykulu wpisuje sie swiadomie, wiec KEYWORDS_EXCLUDE (sito na
+        # przypadkowe trafienia slow kluczowych) go nie dotyczy.
+        if not product_matches_article_number(product):
+            if product_excluded(product) or not product_matches_text(product):
+                continue
 
         original_price = product.get("originalPrice")
         article_numbers = product.get("articleNumbers")
