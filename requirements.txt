@@ -1,9 +1,9 @@
 # Jedyna zewnetrzna zaleznosc tego projektu (wszystko inne w
 # ikea_okazje.py to standardowa biblioteka Pythona).
 #
-# curl_cffi >= 0.7.0 - od tej wersji dostepne sa wszystkie profile
-# impersonacji z CLIENT_PROFILES w ikea_okazje.py (chrome120/123/124), wiec
-# fingerprint TLS zgadza sie z wysylanymi User-Agent/sec-ch-ua. Nie zmieniaj
-# tej granicy "na wszelki wypadek" - patrz README. Testowane z curl_cffi
-# 0.17.0 (ta wersja wymaga Pythona >= 3.10).
+# curl_cffi >= 0.7.0 - od tej wersji dziala alias impersonate="chrome"
+# (najnowszy profil Chrome w danej wersji biblioteki, razem ze zgodnymi
+# User-Agent/sec-ch-ua) oraz requests.Session(impersonate=..., headers=...)
+# uzywane w ikea_okazje.py. Nie zmieniaj tej granicy "na wszelki wypadek" -
+# patrz README. Sprawdzone na 0.7.0 i 0.17.0 (ta wersja wymaga Pythona >= 3.10).
 curl_cffi>=0.7.0

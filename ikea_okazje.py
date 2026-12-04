@@ -118,62 +118,25 @@ BACKOFF_BASE_SECONDS = 60.0
 BACKOFF_CAP_SECONDS = 1800.0
 BACKOFF_JITTER_PERCENT = 20
 
-# Naglowki niezalezne od profilu klienta. user-agent i sec-ch-ua dochodza z
-# BrowserProfile, zeby zgadzaly sie z impersonacja TLS curl_cffi.
-BASE_HEADERS = {
+# "chrome" to alias curl_cffi na NAJNOWSZY profil Chrome w zainstalowanej
+# wersji biblioteki (dziala od 0.7.0). Biblioteka sama ustawia wtedy
+# user-agent i sec-ch-ua* zgodne z fingerprintem TLS, wiec nie wpisujemy ich
+# recznie - reczny zestaw rozjezdzalby sie z fingerprintem po aktualizacji.
+IMPERSONATE_TARGET = "chrome"
+
+# Naglowki zapytania XHR do API, nadpisujace domyslne naglowki nawigacji
+# przegladarki. Celowo bez user-agent i sec-ch-ua* (patrz wyzej).
+REQUEST_HEADERS = {
     "accept": "application/json, text/plain, */*",
     "accept-language": "pl-PL,pl;q=0.8",
     "origin": "https://www.ikea.com",
     "priority": "u=1, i",
     "referer": "https://www.ikea.com/",
-    "sec-ch-ua-mobile": "?0",
-    "sec-ch-ua-platform": '"Windows"',
     "sec-fetch-dest": "empty",
     "sec-fetch-mode": "cors",
     "sec-fetch-site": "same-site",
     "sec-gpc": "1",
 }
-
-# Niezmienny profil klienta: impersonate curl_cffi + zgodne User-Agent/sec-ch-ua.
-@dataclass(frozen=True)
-class BrowserProfile:
-    impersonate: str
-    user_agent: str
-    sec_ch_ua: str
-
-
-# Tylko profile wspierane przez kazda wersje curl_cffi od minimalnej z
-# requirements.txt (>=0.7.0). Nowszy profil wymaga podniesienia tej granicy.
-CLIENT_PROFILES: tuple[BrowserProfile, ...] = (
-    BrowserProfile(
-        impersonate="chrome120",
-        user_agent=(
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-            "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
-        ),
-        sec_ch_ua='"Chromium";v="120", "Not_A Brand";v="8", "Google Chrome";v="120"',
-    ),
-    BrowserProfile(
-        impersonate="chrome123",
-        user_agent=(
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-            "(KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36"
-        ),
-        sec_ch_ua='"Google Chrome";v="123", "Not(A:Brand";v="24", "Chromium";v="123"',
-    ),
-    BrowserProfile(
-        impersonate="chrome124",
-        user_agent=(
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-            "(KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-        ),
-        sec_ch_ua='"Chromium";v="124", "Not?A_Brand";v="24", "Google Chrome";v="124"',
-    ),
-)
-
-# Profil wybrany na biezacy cykl (run_ikea_check_cycle()) - wszystkie
-# zapytania cyklu uzywaja tych samych naglowkow i fingerprintu TLS.
-CURRENT_CLIENT_PROFILE: "BrowserProfile | None" = None
 
 
 # Trwaly stan globalnego backoffu po 403/429 (klucz "blocking_backoff").
@@ -863,14 +826,21 @@ def record_check_started(now=None) -> None:
         log(f"Blad zapisu czasu startu sprawdzenia: {exception_text(exc)}", to_stderr=True)
 
 
-def save_dynamic_state(state: dict) -> None:
-    tmp_path = DYNAMIC_STATE_FILE + ".tmp"
+def atomic_write_json(path: str, data) -> None:
+    """Zapisuje data jako JSON atomowo: najpierw plik .tmp (z fsync), potem
+    os.replace(), wiec czytelnik widzi stary albo nowy plik w calosci, a
+    nagla utrata zasilania nie zostawia polowy zapisu."""
+    tmp_path = path + ".tmp"
     with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(state, f, ensure_ascii=False, indent=2)
+        json.dump(data, f, ensure_ascii=False, indent=2)
         f.write("\n")
         f.flush()
         os.fsync(f.fileno())
-    os.replace(tmp_path, DYNAMIC_STATE_FILE)
+    os.replace(tmp_path, path)
+
+
+def save_dynamic_state(state: dict) -> None:
+    atomic_write_json(DYNAMIC_STATE_FILE, state)
 
 
 def compile_whole_word_patterns(normalized_terms) -> list:
@@ -1028,27 +998,19 @@ def store_display_name(store_id) -> str:
     return name
 
 
-# ---------------- SPOJNY PROFIL KLIENTA (impersonate + naglowki) ----------------
+# ---------------- SESJA HTTP (impersonate + naglowki) ----------------
 
-def choose_client_profile() -> BrowserProfile:
-    """Losuje profil klienta; wolane raz na cykl, nigdy miedzy zapytaniami."""
-    return random.choice(CLIENT_PROFILES)
-
-
-def get_active_client_profile() -> BrowserProfile:
-    """Profil biezacego cyklu; wywolane poza cyklem losuje i zapamietuje."""
-    global CURRENT_CLIENT_PROFILE
-    if CURRENT_CLIENT_PROFILE is None:
-        CURRENT_CLIENT_PROFILE = choose_client_profile()
-    return CURRENT_CLIENT_PROFILE
+# Sesja biezacego sprawdzenia - ustawia ja i zamyka fetch_all_offers().
+CURRENT_HTTP_SESSION = None
 
 
-def build_headers_for_profile(profile: BrowserProfile) -> dict:
-    """BASE_HEADERS + user-agent/sec-ch-ua zgodne z profilem (i jego TLS)."""
-    headers = dict(BASE_HEADERS)
-    headers["user-agent"] = profile.user_agent
-    headers["sec-ch-ua"] = profile.sec_ch_ua
-    return headers
+def new_http_session():
+    """Nowa sesja curl_cffi z impersonacja Chrome i naglowkami zapytania.
+    Wszystkie strony wszystkich sklepow jednego cyklu ida jedna sesja: jedno
+    polaczenie TLS i wspolne cookies, jak w przegladarce. Kazdy cykl dostaje
+    nowa sesje, wiec cookies z odrzuconego zapytania nie przechodza do
+    nastepnego cyklu."""
+    return requests.Session(impersonate=IMPERSONATE_TARGET, headers=REQUEST_HEADERS)
 
 
 # ---------------- IKEA API ----------------
@@ -1110,25 +1072,25 @@ def parse_retry_after_header(raw_value) -> "float | None":
 
 
 def fetch_page_with_retry(store_id: str, page: int) -> dict:
+    """Jedna strona ofert sklepu przez sesje biezacego cyklu (patrz
+    fetch_all_offers() i new_http_session())."""
+    session = CURRENT_HTTP_SESSION
+    if session is None:
+        raise RuntimeError(
+            "Brak sesji HTTP - fetch_page_with_retry() dziala tylko w ramach "
+            "fetch_all_offers()."
+        )
     params = {
         "languageCode": "pl",
         "size": PAGE_SIZE,
         "storeIds": store_id,
         "page": str(page),
     }
-    profile = get_active_client_profile()
-    headers = build_headers_for_profile(profile)
 
     last_error = None
     for attempt in range(MAX_RETRIES + 1):
         try:
-            resp = requests.get(
-                API_URL,
-                headers=headers,
-                params=params,
-                timeout=REQUEST_TIMEOUT,
-                impersonate=profile.impersonate,
-            )
+            resp = session.get(API_URL, params=params, timeout=REQUEST_TIMEOUT)
         except Exception as exc:
             last_error = exc
         else:
@@ -1227,31 +1189,42 @@ def fetch_all_offers() -> tuple:
     """Pobiera oferty ze wszystkich STORE_IDS; blad jednego sklepu nie
     przerywa cyklu. Zwraca (content, store_errors), gdzie store_errors to
     {store_id: wyjatek} - oryginalne wyjatki, zeby rozpoznac 403/429."""
+    global CURRENT_HTTP_SESSION
     all_content = []
     store_errors = {}
-    for i, store_id in enumerate(STORE_IDS):
+    with new_http_session() as session:
+        CURRENT_HTTP_SESSION = session
         try:
-            all_content.extend(fetch_store_offers(store_id))
-        except Exception as exc:
-            log(f"Blad pobierania sklepu {store_id}: {exc}", to_stderr=True)
-            store_errors[store_id] = exc
-        if i < len(STORE_IDS) - 1:
-            time.sleep(random.uniform(*STORE_JITTER_RANGE))
+            for i, store_id in enumerate(STORE_IDS):
+                try:
+                    all_content.extend(fetch_store_offers(store_id))
+                except Exception as exc:
+                    log(f"Blad pobierania sklepu {store_id}: {exc}", to_stderr=True)
+                    store_errors[store_id] = exc
+                if i < len(STORE_IDS) - 1:
+                    time.sleep(random.uniform(*STORE_JITTER_RANGE))
+        finally:
+            CURRENT_HTTP_SESSION = None
     return all_content, store_errors
 
 
-def product_matches(product: dict) -> bool:
+def product_matches_text(product: dict) -> bool:
+    """Dopasowanie po slowach kluczowych (tytul + opis)."""
     haystack = normalize_text(f"{product.get('title', '')} {product.get('description', '')}")
     if MATCH_WHOLE_WORDS:
-        text_match = any(pattern.search(haystack) for pattern in WHOLE_WORD_TERM_PATTERNS)
-    else:
-        text_match = any(term in haystack for term in NORMALIZED_TERMS)
+        return any(pattern.search(haystack) for pattern in WHOLE_WORD_TERM_PATTERNS)
+    return any(term in haystack for term in NORMALIZED_TERMS)
 
+
+def product_matches_article_number(product: dict) -> bool:
+    """Dopasowanie po numerze artykulu z SEARCH_ARTICLE_NUMBERS."""
     raw_article_numbers = product.get("articleNumbers") or []
     normalized_article_numbers = {normalize_article_number(an) for an in raw_article_numbers}
-    article_match = any(an in normalized_article_numbers for an in SEARCH_ARTICLE_NUMBERS)
+    return any(an in normalized_article_numbers for an in SEARCH_ARTICLE_NUMBERS)
 
-    return text_match or article_match
+
+def product_matches(product: dict) -> bool:
+    return product_matches_text(product) or product_matches_article_number(product)
 
 
 def product_excluded(product: dict) -> bool:
@@ -1293,10 +1266,11 @@ def calc_discount_percent(price, original_price):
 def flatten_matching_offers(content: list) -> list:
     result = []
     for product in content:
-        if product_excluded(product):
-            continue
-        if not product_matches(product):
-            continue
+        # Numer artykulu wpisuje sie swiadomie, wiec KEYWORDS_EXCLUDE (sito na
+        # przypadkowe trafienia slow kluczowych) go nie dotyczy.
+        if not product_matches_article_number(product):
+            if product_excluded(product) or not product_matches_text(product):
+                continue
 
         original_price = product.get("originalPrice")
         article_numbers = product.get("articleNumbers")
@@ -1415,20 +1389,14 @@ def save_seen_state(seen: set, pending: dict) -> None:
 
 
 def _write_seen_state(seen: set, pending: dict) -> None:
-    """Atomowy zapis (plik .tmp + os.replace); pusty pending jest pomijany."""
-    tmp_path = STATE_FILE + ".tmp"
+    """Atomowy zapis (patrz atomic_write_json()); pusty pending jest pomijany."""
     payload = {"seen": sorted(seen)}
     if pending:
         payload["pending"] = {
             uuid: sorted(channels)
             for uuid, channels in pending.items()
         }
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2)
-        f.write("\n")
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp_path, STATE_FILE)
+    atomic_write_json(STATE_FILE, payload)
 
 
 # Pola oferty w LAST_MATCHES_FILE - tylko to, czego potrzebuje /oferty.
@@ -1448,13 +1416,7 @@ def save_last_matches(matching_offers: list, incomplete_store_ids, checked_at: f
         "incomplete_store_ids": [str(store_id) for store_id in incomplete_store_ids],
         "offers": [{field: offer.get(field) for field in fields} for offer in matching_offers],
     }
-    tmp_path = LAST_MATCHES_FILE + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False, indent=2)
-        f.write("\n")
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp_path, LAST_MATCHES_FILE)
+    atomic_write_json(LAST_MATCHES_FILE, payload)
 
 
 def _sanitize_last_match_offer(raw: dict) -> dict:
@@ -2341,10 +2303,7 @@ def load_telegram_offset() -> int:
 
 
 def save_telegram_offset(offset: int) -> None:
-    tmp_path = TELEGRAM_OFFSET_FILE + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        json.dump({"offset": offset}, f)
-    os.replace(tmp_path, TELEGRAM_OFFSET_FILE)
+    atomic_write_json(TELEGRAM_OFFSET_FILE, {"offset": offset})
 
 
 def telegram_get_updates(offset: int, timeout: int = 0) -> list:
@@ -2974,10 +2933,6 @@ def _run_check_cycle() -> tuple:
         )
         summary["skip_reason"] = "brak slow kluczowych i numerow artykulow"
         return 0, CYCLE_SKIPPED, None
-
-    # Jeden profil klienta na caly cykl (wszystkie strony i sklepy).
-    global CURRENT_CLIENT_PROFILE
-    CURRENT_CLIENT_PROFILE = choose_client_profile()
 
     if STORE_IDS:
         record_check_started()
