@@ -26,7 +26,7 @@ połączenie i wspólne cookies); kolejne sprawdzenie zaczyna z nową sesją.
 python3 -m pip install -r requirements.txt
 ```
 
-Na Windowsie (natywnie albo w WSL) zobacz sekcję "Windows: Harmonogram
+Ta sekcja dotyczy systemu Linux, dla Windowsa (natywnie albo w WSL) zobacz sekcję "Windows: Harmonogram
 zadań albo WSL".
 
 Jedyna zależność to `curl_cffi`, minimalna wymagana wersja `0.7.0`
