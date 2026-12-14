@@ -26,6 +26,9 @@ połączenie i wspólne cookies); kolejne sprawdzenie zaczyna z nową sesją.
 python3 -m pip install -r requirements.txt
 ```
 
+Na Windowsie (natywnie albo w WSL) zobacz sekcję "Windows: Harmonogram
+zadań albo WSL".
+
 Jedyna zależność to `curl_cffi`, minimalna wymagana wersja `0.7.0`
 (potrzebna do impersonacji Chrome 124 - nie schodź poniżej tej wersji).
 Zalecany Python 3.10+ (testowany w CI na 3.10, 3.12 i 3.13): aktualny
@@ -292,6 +295,222 @@ kolidować z cronem/systemd. Użyj tej samej blokady:
 /usr/bin/flock -n /home/TWOJ_UZYTKOWNIK/.ikea_okazje.lock \
   /usr/bin/python3 /home/TWOJ_UZYTKOWNIK/ikeaokazje/ikea_okazje.py
 ```
+
+## Windows: Harmonogram zadań albo WSL
+
+Na Windowsie są dwie drogi. Obie używają Harmonogramu zadań (Task
+Scheduler) zamiast crona, w trybie `RUN_MODE=cron`:
+
+- **Natywnie** - Python dla Windows, zadanie uruchamia
+  `windows\ikea-okazje.cmd`. Mniej elementów, nie trzeba WSL.
+- **WSL** - skrypt działa w Linuksie (np. Ubuntu w WSL), a Harmonogram
+  zadań co 30 minut wywołuje go przez `wsl.exe`
+  (`windows/ikea-okazje-wsl.sh`). Wybierz tę drogę, jeśli i tak masz WSL
+  albo wolisz konfigurację identyczną jak na serwerze z Linuksem.
+
+Obie drogi naraz (albo któraś z nich razem z cronem/systemd w WSL) to dwie
+kopie skryptu z tym samym botem - patrz "Uruchamianie: cron albo systemd
+(nigdy oba naraz)". Zadanie i tak działa tylko wtedy, gdy komputer jest
+włączony i nie śpi; opcja "uruchom jak najszybciej po pominięciu" nadrabia
+jedno przegapione uruchomienie po wybudzeniu.
+
+### Natywnie (Python dla Windows)
+
+Zainstaluj Pythona 3.10+ z [python.org](https://www.python.org/downloads/windows/)
+(razem z launcherem `py`) i Git dla Windows. W PowerShellu (zwykłym, nie
+jako administrator):
+
+```powershell
+cd $HOME
+git clone https://github.com/pawelstecki/ikeaokazje.git
+cd ikeaokazje
+py -3 -m venv .venv
+.venv\Scripts\python.exe -m pip install -r requirements.txt
+
+New-Item -ItemType Directory -Force "$HOME\.config" | Out-Null
+Copy-Item .env.example "$HOME\.config\ikea-okazje.env"
+notepad "$HOME\.config\ikea-okazje.env"
+```
+
+Plik konfiguracji jest w tym samym miejscu co na Linuksie, tylko
+względem katalogu profilu: `C:\Users\TWOJ_UZYTKOWNIK\.config\ikea-okazje.env`.
+Pliki stanu (`.ikea_okazje_*.json`) też trafiają do
+`C:\Users\TWOJ_UZYTKOWNIK`. `chmod 600` na Windowsie nie istnieje
+i skrypt go nie sprawdza: katalog profilu domyślnie jest dostępny tylko
+dla Ciebie i administratorów. W `.env` zostaw `RUN_MODE=cron` (domyślny).
+Notatnik może zapisać plik jako UTF-8 z BOM - skrypt to obsługuje.
+
+`windows\ikea-okazje.cmd` uruchamia skrypt Pythonem z `.venv` w repo
+(bez `.venv` - przez `py -3`) i dopisuje całe wyjście do
+`C:\Users\TWOJ_UZYTKOWNIK\ikea_okazje.log`, bo Harmonogram zadań nie
+zapisuje wyjścia programów. Inny interpreter albo plik logu ustawisz
+zmiennymi `IKEA_OKAZJE_PYTHON` i `IKEA_OKAZJE_LOG` (opis na początku
+pliku `.cmd`). Pierwszy test:
+
+```powershell
+.\windows\ikea-okazje.cmd
+Get-Content $HOME\ikea_okazje.log -Tail 20
+```
+
+Rejestracja zadania co 30 minut (w PowerShellu, z katalogu repo):
+
+```powershell
+$repo = (Get-Location).Path
+$action = New-ScheduledTaskAction -Execute "cmd.exe" `
+    -Argument "/c `"$repo\windows\ikea-okazje.cmd`"" -WorkingDirectory $repo
+$trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) `
+    -RepetitionInterval (New-TimeSpan -Minutes 30)
+$settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew `
+    -StartWhenAvailable -RunOnlyIfNetworkAvailable `
+    -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+    -ExecutionTimeLimit (New-TimeSpan -Minutes 25)
+Register-ScheduledTask -TaskName "IKEA Okazje" -Action $action `
+    -Trigger $trigger -Settings $settings `
+    -Description "ikeaokazje: sprawdzanie Okazji na okraglo (RUN_MODE=cron)"
+```
+
+Co robią ustawienia:
+
+- `-MultipleInstances IgnoreNew` zastępuje `flock -n`: gdy poprzednie
+  uruchomienie jeszcze trwa, nowe jest pomijane, więc dwie kopie nie
+  działają naraz.
+- `-StartWhenAvailable` - uruchomienie przegapione przez uśpienie albo
+  wyłączenie komputera rusza zaraz po jego włączeniu.
+- `-RunOnlyIfNetworkAvailable` - bez sieci zadanie nie startuje, zamiast
+  kończyć się błędem i liczyć do alertu o awarii monitora.
+- `-ExecutionTimeLimit 25 min` - jedno przejście trwa zwykle kilka
+  sekund, przy ponowieniach i timeoutach po stronie IKEA do ok. 80 s na
+  sklep. Po limicie Windows zabija proces; pliki stanu są zapisywane
+  atomowo, więc zostają poprawne.
+
+Tak zarejestrowane zadanie działa tylko wtedy, gdy jesteś zalogowany (także
+przy zablokowanym ekranie) i co 30 minut na chwilę pokazuje okno konsoli.
+Żeby działało bez logowania i bez okna, zarejestruj je w PowerShellu
+uruchomionym jako administrator, z dodatkowym parametrem (Windows nie
+zapisuje wtedy hasła, a zadanie ma dostęp do internetu, tylko nie do
+udziałów sieciowych):
+
+```powershell
+    -Principal (New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType S4U)
+```
+
+Obsługa zadania:
+
+```powershell
+Start-ScheduledTask -TaskName "IKEA Okazje"      # uruchom teraz
+Get-ScheduledTaskInfo -TaskName "IKEA Okazje"    # LastTaskResult = kod wyjscia
+Unregister-ScheduledTask -TaskName "IKEA Okazje" # usun zadanie
+```
+
+Ręcznie uruchamiaj skrypt przez `Start-ScheduledTask`, a nie przez
+`ikea-okazje.cmd` albo `python ikea_okazje.py`: tylko wtedy obowiązuje
+`IgnoreNew` i ręczny przebieg nie nałoży się na zaplanowany.
+`LastTaskResult` to kod wyjścia skryptu: `0` - OK, `1`-`3` - błąd
+sprawdzania, wysyłki albo pliku stanu (szczegóły w logu), `78` (w GUI `0x4E`) - błąd
+konfiguracji w `.env`. `267009` (`0x41301`) znaczy, że zadanie właśnie
+działa.
+
+To samo w GUI (`taskschd.msc`): "Utwórz zadanie...", karta "Wyzwalacze" -
+"Jednorazowo", "Powtarzaj zadanie co: 30 minut" na czas
+nieokreślony; "Akcje" - program `cmd.exe`, argumenty
+`/c "C:\Users\TWOJ_UZYTKOWNIK\ikeaokazje\windows\ikea-okazje.cmd"`;
+"Warunki" - "Uruchom tylko wtedy, gdy jest dostępne połączenie sieciowe",
+odznacz "Uruchom zadanie tylko wtedy, gdy komputer jest zasilany
+z sieci"; "Ustawienia" - "Uruchom zadanie jak najszybciej po pominięciu
+zaplanowanego uruchomienia", "Zatrzymaj zadanie, jeśli działa dłużej niż"
+(np. 1 godzina) i "Jeśli zadanie jest już uruchomione: Nie uruchamiaj nowego
+wystąpienia".
+
+Aktualizacja: `git pull`, potem
+`.venv\Scripts\python.exe -m pip install -U -r requirements.txt`.
+
+`RUN_MODE=daemon` na Windowsie też działa (zadanie z wyzwalaczem "Przy
+logowaniu" i bez limitu czasu, `-ExecutionTimeLimit (New-TimeSpan)`),
+ale go nie polecam: "Zakończ" w Harmonogramie zadań zabija proces od razu
+zamiast łagodnego zatrzymania jak `SIGTERM` pod systemd, więc
+powiadomienie wysłane tuż przed tym może przyjść drugi raz, a Harmonogram
+zadań nie ma odpowiednika `Restart=on-failure` z
+`RestartPreventExitStatus`.
+
+### WSL
+
+WSL zatrzymuje dystrybucję chwilę po zamknięciu ostatniego terminala
+i cron ani usługa systemd w środku nie trzymają jej przy życiu. Dlatego
+skrypt w WSL uruchamia Harmonogram zadań Windows: `wsl.exe` startuje
+dystrybucję na jedno przejście (`RUN_MODE=cron`), a po nim WSL sam ją
+zatrzymuje. W WSL **nie** dodawaj wpisu do crona ani usługi systemd.
+
+W terminalu WSL (np. Ubuntu) zainstaluj skrypt jak na Linuksie, w katalogu
+domowym WSL, a nie na dysku Windows (`/mnt/c/...`: tam dostęp do plików
+jest wolniejszy, a `chmod` i bit wykonywania zależą od opcji montowania):
+
+```
+sudo apt install python3-venv git
+cd ~
+git clone https://github.com/pawelstecki/ikeaokazje.git
+cd ikeaokazje
+python3 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+mkdir -p ~/.config
+cp .env.example ~/.config/ikea-okazje.env
+chmod 600 ~/.config/ikea-okazje.env
+nano ~/.config/ikea-okazje.env
+```
+
+`.venv` omija blokadę `pip install` w systemowym Pythonie nowszych
+Ubuntu/Debiana (PEP 668). `windows/ikea-okazje-wsl.sh` używa go
+automatycznie (bez `.venv` - `/usr/bin/python3`), bierze tę samą blokadę
+`flock -n ~/.ikea_okazje.lock` co cron i systemd i dopisuje wyjście do
+`~/ikea_okazje.log`. Ścieżki zmienisz zmiennymi `IKEA_OKAZJE_PYTHON`,
+`IKEA_OKAZJE_LOCK` i `IKEA_OKAZJE_LOG`. Test w WSL:
+
+```
+~/ikeaokazje/windows/ikea-okazje-wsl.sh
+tail -n 20 ~/ikea_okazje.log
+```
+
+Skrypt `.sh` przechodzi przez `flock`, więc ręczne uruchomienie w WSL
+nie nałoży się na zaplanowane.
+
+Rejestracja zadania - w PowerShellu po stronie Windows. Nazwę dystrybucji
+sprawdzisz przez `wsl -l -v`, a ścieżkę katalogu domowego WSL przez
+`echo $HOME` w WSL:
+
+```powershell
+$distro = "Ubuntu"
+$script = "/home/TWOJ_UZYTKOWNIK/ikeaokazje/windows/ikea-okazje-wsl.sh"
+$action = New-ScheduledTaskAction -Execute "wsl.exe" `
+    -Argument "-d $distro --exec $script"
+$trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) `
+    -RepetitionInterval (New-TimeSpan -Minutes 30)
+$settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew `
+    -StartWhenAvailable -RunOnlyIfNetworkAvailable `
+    -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+    -ExecutionTimeLimit (New-TimeSpan -Minutes 25)
+Register-ScheduledTask -TaskName "IKEA Okazje (WSL)" -Action $action `
+    -Trigger $trigger -Settings $settings `
+    -Description "ikeaokazje w WSL: sprawdzanie Okazji na okraglo (RUN_MODE=cron)"
+```
+
+Ustawienia znaczą to samo co w wariancie natywnym. Zadanie WSL zostaw
+z domyślnym "Uruchom tylko wtedy, gdy użytkownik jest zalogowany" (bez
+`S4U`): WSL działa per użytkownik i z zadań uruchamianych bez
+zalogowania często nie startuje (np.
+[microsoft/WSL#9271](https://github.com/microsoft/WSL/issues/9271)).
+Zablokowany ekran nie przeszkadza, wylogowanie tak. Co 30 minut na chwilę
+pojawi się okno `wsl.exe`.
+
+`LastTaskResult` (`Get-ScheduledTaskInfo`) to kod wyjścia skryptu
+z WSL, jak w wariancie natywnym; `1` bez wpisu w logu oznacza zwykle, że
+blokada `flock` była zajęta (działa inna kopia). Gdy `wsl.exe` nie
+wystartuje, kod jest duży (np. `0xFFFFFFFF`) - uruchom wtedy
+`wsl -d Ubuntu --exec /bin/true` w PowerShellu, żeby zobaczyć komunikat.
+
+Usługa systemd w WSL (`RUN_MODE=daemon`, sekcja "systemd") też jest
+możliwa po włączeniu systemd w `/etc/wsl.conf`, ale wymaga utrzymywania
+WSL przy życiu (ustawienia bezczynności w `.wslconfig` albo stale
+otwarta sesja `wsl.exe`) i zatrzymuje się razem z WSL. Wariant
+z Harmonogramem zadań ma mniej takich pułapek.
 
 ## Wyszukiwanie i powiadomienia
 
