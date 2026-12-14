@@ -1,0 +1,4 @@
+# Pliki wsadowe Windows musza miec CRLF, skrypty powloki LF - niezaleznie
+# od core.autocrlf u osoby, ktora klonuje repo.
+*.cmd text eol=crlf
+*.sh text eol=lf
