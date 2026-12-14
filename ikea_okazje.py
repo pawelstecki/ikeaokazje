@@ -246,13 +246,18 @@ def load_env_file(path: str) -> dict:
     if not os.path.isfile(path):
         return values
 
+    # Na Windowsie bity uprawnien POSIX nic nie mowia o dostepie (decyduja
+    # ACL NTFS, a os.stat() zwraca zawsze 0o666/0o444), wiec sprawdzamy je
+    # tylko tam, gdzie chmod 600 jest mozliwy. Pod WSL to zwykly Linux.
     permissions = os.stat(path).st_mode & 0o777
-    if permissions & 0o077:
+    if os.name != "nt" and permissions & 0o077:
         raise ConfigError(
             f"Zbyt szerokie uprawnienia pliku {path}: {oct(permissions)}. Ustaw chmod 600."
         )
 
-    with open(path, "r", encoding="utf-8") as f:
+    # utf-8-sig: Notatnik Windows potrafi zapisac UTF-8 z BOM; bez tego BOM
+    # doklejalby sie do pierwszego klucza i ten wpis bylby po cichu pomijany.
+    with open(path, "r", encoding="utf-8-sig") as f:
         for line_number, line in enumerate(f, 1):
             line = line.strip()
             if not line or line.startswith("#") or "=" not in line:
@@ -3437,7 +3442,24 @@ def warn_if_systemd_without_daemon_mode() -> None:
         )
 
 
+def make_console_output_safe() -> None:
+    """Log nie moze wywrocic skryptu przez znak spoza kodowania konsoli.
+    Na Windowsie stdout przekierowany do pliku (Harmonogram zadan) ma
+    kodowanie ANSI (np. cp1250), w ktorym nie ma np. emoji z nazwy
+    produktu albo komendy Telegrama; zamiast UnicodeEncodeError taki znak
+    trafia do logu jako \\uXXXX. Przy UTF-8 (Linux, WSL) nic sie nie zmienia."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            reconfigure(errors="backslashreplace")
+        except (OSError, ValueError):
+            pass
+
+
 def main() -> int:
+    make_console_output_safe()
     try:
         initialize_runtime()
     except ConfigError as exc:
