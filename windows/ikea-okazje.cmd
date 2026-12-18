@@ -1,6 +1,6 @@
 @echo off
 rem Jedno uruchomienie ikea_okazje.py pod Windows (Harmonogram zadan).
-rem Opis w README, sekcja "Windows: Harmonogram zadan".
+rem Opis w docs/zaawansowane.md, sekcja "Windows: Harmonogram zadan".
 rem
 rem Harmonogram zadan nie zapisuje wyjscia programu, wiec ten plik dopisuje
 rem stdout i stderr do logu. Kod wyjscia skryptu (0, 1, 2, 78) trafia do
