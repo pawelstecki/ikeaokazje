@@ -11,8 +11,8 @@ Komendy Telegrama (tylko z czatu TELEGRAM_CHAT_ID):
     /usun <slowo>      - usun slowo kluczowe
     /numer <nr>        - dodaj numer artykulu
     /usunnumer <nr>    - usun numer artykulu
-    /sklepy            - pokaz aktywne i dostepne sklepy
-    /dodajsklep <ID>   - dodaj sklep do monitoringu
+    /sklepy [kraj]     - pokaz aktywne i dostepne sklepy (np. /sklepy de)
+    /dodajsklep <ID>   - dodaj sklep do monitoringu (z innego kraju: de:324)
     /usunsklep <ID>    - usun sklep z monitoringu
     /status            - pokaz monitorowane slowa/numery/sklepy i stan
                          sprawdzania (ostatnie sprawdzenie, backoff, alert)
@@ -195,6 +195,10 @@ DYNAMIC_STATE_FILE = os.path.expanduser("~/.ikea_okazje_dynamic.json")
 TELEGRAM_OFFSET_FILE = os.path.expanduser("~/.ikea_okazje_telegram_offset.json")
 # Dopasowania z ostatniego sprawdzenia (dla /oferty i /status).
 LAST_MATCHES_FILE = os.path.expanduser("~/.ikea_okazje_last_matches.json")
+# Listy sklepow pobrane z ikea.com (dla /sklepy <kraj> i /dodajsklep).
+STORE_CATALOG_FILE = os.path.expanduser("~/.ikea_okazje_stores.json")
+# Slugi sklepow do linkow rezerwacji, poznane z API (patrz OFFERS_PUBLIC_URL).
+STORE_SLUGS_FILE = os.path.expanduser("~/.ikea_okazje_store_slugs.json")
 
 SMTP_TIMEOUT = 30
 REQUEST_TIMEOUT = 15
@@ -216,6 +220,46 @@ KNOWN_STORES = {
     "307": {"name": "IKEA Warszawa Targowek", "slug": "warszawa+targówek"},
     "294": {"name": "IKEA Wroclaw", "slug": "wrocław"},
 }
+
+# Kraje (rynki IKEA): kod kraju z adresu ikea.com/<kraj>/<jezyk>/ -> domyslny
+# jezyk strony. Jezyk idzie do API (languageCode) i do adresow stron.
+# COUNTRY_LANGUAGES z .env nadpisuje jezyk (np. ch:fr) albo dodaje kraj
+# spoza tej listy. Sklep bez przedrostka kraju (np. 294) nalezy do COUNTRY
+# z .env (domyslnie pl); sklep z innego kraju to <kraj>:<numer>, np. de:324.
+DEFAULT_COUNTRY = "pl"
+IKEA_MARKET_LANGUAGES = {
+    "at": "de", "au": "en", "be": "nl", "ca": "en", "ch": "de", "cz": "cs",
+    "de": "de", "dk": "da", "ee": "et", "es": "es", "fi": "fi", "fr": "fr",
+    "gb": "en", "hr": "hr", "hu": "hu", "ie": "en", "it": "it", "jp": "ja",
+    "kr": "ko", "lt": "lt", "lv": "lv", "nl": "nl", "no": "no", "pl": "pl",
+    "pt": "pt", "ro": "ro", "rs": "sr", "se": "sv", "si": "sl", "sk": "sk",
+    "us": "en",
+}
+# Wbudowane listy sklepow (bez zapytania do IKEA) - na razie tylko Polska.
+BUILTIN_STORES = {"pl": KNOWN_STORES}
+
+# Lista sklepow kraju z ikea.com (ten sam plik, z ktorego korzysta strona
+# IKEA). Pobierana tylko przez komendy sklepow w Telegramie i trzymana w
+# STORE_CATALOG_FILE, wiec nie dodaje zapytan do zwyklego sprawdzania ofert.
+STORE_CATALOG_URL = (
+    "https://www.ikea.com/{country}/{language}/meta-data/informera/"
+    "stores-suggested-detailed.json"
+)
+# Lista sklepow zmienia sie rzadko - odswiezamy ja najwyzej raz na tydzien.
+STORE_CATALOG_MAX_AGE_SECONDS = 7 * 24 * 3600
+
+# Drugi endpoint ofert IKEA: zwraca przy ofercie gotowy link
+# (.../second-hand/buy-from-ikea/#/<slug sklepu>/<numer oferty>), ale ma
+# inne pola niz API_URL. Uzywamy go tylko, zeby raz poznac slug sklepu,
+# ktorego nie ma w STORE_URL_SLUGS ani w KNOWN_STORES - jedno zapytanie na
+# sklep, zapamietane w STORE_SLUGS_FILE.
+OFFERS_PUBLIC_URL = (
+    "https://web-api.ikea.com/circular/circular-asis/offers/public/{country}/{language}"
+)
+# Sklep bez ofert (albo bez linku w odpowiedzi) sprawdzamy ponownie
+# najwczesniej po dobie.
+STORE_SLUG_RETRY_SECONDS = 24 * 3600
+STORE_SLUG_FROM_URL_PATTERN = re.compile(r"/second-hand/buy-from-ikea/#/([^/?#]+)/")
 # ------------------------------------------------------------------------
 
 
@@ -454,8 +498,9 @@ def parse_bool(raw, default):
 
 
 def parse_store_url_slugs(raw: str, default: dict) -> dict:
-    """Parsuje STORE_URL_SLUGS ("ID:slug,ID:slug") do {store_id: slug}.
-    Niepoprawne wpisy sa pomijane; gdy nie ma zadnego poprawnego - default."""
+    """Parsuje STORE_URL_SLUGS ("ID:slug,kraj:ID:slug") do {klucz sklepu:
+    slug}; klucz jak w STORE_IDS (patrz store_key()). Niepoprawne wpisy sa
+    pomijane; gdy nie ma zadnego poprawnego - default."""
     if not raw or not raw.strip():
         return default
     result = {}
@@ -465,12 +510,102 @@ def parse_store_url_slugs(raw: str, default: dict) -> dict:
             continue
         if ":" not in entry:
             continue
-        store_id, _, slug = entry.partition(":")
-        store_id = store_id.strip()
-        slug = slug.strip()
-        if store_id and slug:
-            result[store_id] = slug
+        parts = [part.strip() for part in entry.split(":", 2)]
+        if (
+            len(parts) == 3
+            and COUNTRY_CODE_PATTERN.fullmatch(parts[0])
+            and parts[1].isdigit()
+        ):
+            # kraj:ID:slug, np. de:324:berlin+lichtenberg
+            key = store_key(parts[0].lower(), parts[1])
+            slug = parts[2]
+        else:
+            store_id, _, slug = entry.partition(":")
+            key = store_id.strip()
+            slug = slug.strip()
+        if key and slug:
+            result[key] = slug
     return result if result else default
+
+
+COUNTRY_CODE_PATTERN = re.compile(r"[A-Za-z]{2}")
+LANGUAGE_CODE_PATTERN = re.compile(r"[A-Za-z]{2}")
+
+
+def parse_country(raw) -> str:
+    """COUNTRY: kraj sklepow podanych bez przedrostka (np. 294). Pusty -> pl;
+    kraj spoza IKEA_MARKET_LANGUAGES i COUNTRY_LANGUAGES -> ConfigError."""
+    value = ("" if raw is None else raw).strip()
+    country = value.lower() or DEFAULT_COUNTRY
+    if not COUNTRY_CODE_PATTERN.fullmatch(country) or market_language(country) is None:
+        raise ConfigError(
+            f"Nieprawidlowe COUNTRY w {CONFIG_FILE}: '{value}'. Oczekiwany "
+            f"dwuliterowy kod kraju IKEA: {supported_countries_text()} (inny "
+            "kraj dodasz przez COUNTRY_LANGUAGES, np. COUNTRY_LANGUAGES=xx:en)."
+        )
+    return country
+
+
+def parse_country_languages(raw) -> dict:
+    """COUNTRY_LANGUAGES ("ch:fr,be:fr") -> {kraj: jezyk}. Pusty -> {}; zly
+    wpis -> ConfigError (cicho pominiety dalby zapytania w zlym jezyku)."""
+    if raw is None or raw.strip() == "":
+        return {}
+    result = {}
+    for entry in raw.split(","):
+        entry = entry.strip()
+        if not entry:
+            continue
+        country, _, language = (part.strip() for part in entry.partition(":"))
+        if not (
+            COUNTRY_CODE_PATTERN.fullmatch(country)
+            and LANGUAGE_CODE_PATTERN.fullmatch(language)
+        ):
+            raise ConfigError(
+                f"Nieprawidlowe COUNTRY_LANGUAGES w {CONFIG_FILE}: '{entry}'. "
+                "Oczekiwany format kraj:jezyk po przecinku, np. ch:fr,be:fr."
+            )
+        result[country.lower()] = language.lower()
+    return result
+
+
+# MAX_PRICE_<WALUTA> (np. MAX_PRICE_EUR=80): limit ceny dla jednej waluty.
+MAX_PRICE_CURRENCY_KEY_PATTERN = re.compile(r"MAX_PRICE_([A-Za-z]{3})")
+
+
+def parse_max_prices_by_currency(env: dict) -> dict:
+    """{WALUTA: limit} z kluczy MAX_PRICE_<WALUTA>; puste wartosci sa
+    pomijane, zla wartosc konczy start ConfigError (jak MAX_PRICE)."""
+    result = {}
+    for key, raw in env.items():
+        match = MAX_PRICE_CURRENCY_KEY_PATTERN.fullmatch(key)
+        if not match:
+            continue
+        value = parse_optional_non_negative_number(raw, key)
+        if value is not None:
+            result[match.group(1).upper()] = value
+    return result
+
+
+def parse_store_ids_setting(raw) -> list:
+    """STORE_IDS z .env -> lista kluczy sklepow (patrz store_key()). Wpis
+    z nieznanym krajem konczy start ConfigError."""
+    result = []
+    for entry in parse_list(raw, ["294"]):
+        ref = parse_store_ref(entry)
+        if ref is None:
+            key = entry  # nietypowy wpis jak w starszych wersjach - bez zmian
+        else:
+            country, store_id = ref
+            if market_language(country) is None:
+                raise ConfigError(
+                    f"Nieprawidlowe STORE_IDS w {CONFIG_FILE}: '{entry}' - nieznany "
+                    f"kraj '{country}'. Znane kraje: {supported_countries_text()}."
+                )
+            key = store_key(country, store_id)
+        if key not in result:
+            result.append(key)
+    return result
 
 
 def normalize_article_number(value) -> str:
@@ -607,6 +742,13 @@ CHECK_HOURS = None
 
 STORE_URL_SLUGS: dict = {}
 
+# Kraj sklepow bez przedrostka (COUNTRY) i nadpisania jezykow krajow.
+COUNTRY = DEFAULT_COUNTRY
+COUNTRY_LANGUAGES: dict = {}
+# Limity ceny dla pojedynczych walut (MAX_PRICE_<WALUTA>); MAX_PRICE dotyczy
+# walut bez wlasnego limitu.
+MAX_PRICE_BY_CURRENCY: dict = {}
+
 SMTP_HOST = None
 SMTP_PORT = None
 SMTP_USER = None
@@ -638,6 +780,121 @@ SHUTDOWN_EVENT = threading.Event()
 # Prosba o sprawdzenie ofert od razu (/sprawdz): ustawia handle_command(),
 # konsumuja run_daemon() i main() w trybie cron.
 FORCE_CHECK_REQUESTED = threading.Event()
+
+
+# ---------------- KRAJE I KLUCZE SKLEPOW ----------------
+# Klucz sklepu w STORE_IDS: sam numer dla sklepu z COUNTRY (np. "294"),
+# "<kraj>:<numer>" dla innego kraju (np. "de:324"). Do API idzie sam numer.
+
+# "294", "de:324", "DE:324", "de 324"
+STORE_REF_PATTERN = re.compile(r"(?:([A-Za-z]{2})\s*[:\s]\s*)?([0-9]+)")
+
+
+def market_language(country) -> "str | None":
+    """Jezyk strony IKEA danego kraju (COUNTRY_LANGUAGES ma pierwszenstwo)
+    albo None dla nieznanego kraju."""
+    country = str(country).lower()
+    return COUNTRY_LANGUAGES.get(country) or IKEA_MARKET_LANGUAGES.get(country)
+
+
+def supported_countries() -> list:
+    """Posortowane kody znanych krajow (wbudowane + COUNTRY_LANGUAGES)."""
+    return sorted(set(IKEA_MARKET_LANGUAGES) | set(COUNTRY_LANGUAGES))
+
+
+def supported_countries_text() -> str:
+    return ", ".join(supported_countries())
+
+
+def parse_store_ref(text) -> "tuple | None":
+    """'294' -> (COUNTRY, '294'), 'de:324' albo 'DE 324' -> ('de', '324');
+    tekst w innym formacie -> None. Nie sprawdza, czy kraj jest znany."""
+    match = STORE_REF_PATTERN.fullmatch(str(text).strip())
+    if not match:
+        return None
+    country = (match.group(1) or COUNTRY).lower()
+    return country, match.group(2)
+
+
+def store_key(country, store_id) -> str:
+    """Klucz sklepu w STORE_IDS (patrz opis sekcji)."""
+    country = str(country).lower()
+    store_id = str(store_id)
+    return store_id if country == COUNTRY else f"{country}:{store_id}"
+
+
+def store_ref_parts(ref) -> tuple:
+    """(kraj, numer) klucza z STORE_IDS; nietypowy wpis -> (COUNTRY, wpis)."""
+    parsed = parse_store_ref(ref)
+    return parsed if parsed is not None else (COUNTRY, str(ref))
+
+
+def canonical_store_ids(store_ids) -> list:
+    """Klucze sklepow w jednej postaci (np. 'PL:294' -> '294' przy
+    COUNTRY=pl), bez duplikatow, w tej samej kolejnosci."""
+    result = []
+    for ref in store_ids:
+        parsed = parse_store_ref(ref)
+        key = store_key(*parsed) if parsed is not None else str(ref)
+        if key not in result:
+            result.append(key)
+    return result
+
+
+def ikea_site_path(country) -> str:
+    """'pl/pl', 'de/de', 'ch/fr' - poczatek adresu strony IKEA kraju."""
+    country = str(country).lower()
+    return f"{country}/{market_language(country) or 'en'}"
+
+
+def second_hand_page_url(country=None) -> str:
+    """Strona "Okazje na okraglo" (second-hand) danego kraju."""
+    path = ikea_site_path(country or COUNTRY)
+    return f"https://www.ikea.com/{path}/second-hand/buy-from-ikea/"
+
+
+def accept_language_header(country) -> str:
+    """Naglowek accept-language jak w przegladarce z danego kraju."""
+    country = str(country).lower()
+    language = market_language(country) or "en"
+    return f"{language}-{country.upper()},{language};q=0.8"
+
+
+def country_for_api_store_id(store_id) -> str:
+    """Kraj sklepu z odpowiedzi API (storeId to sam numer): wg STORE_IDS,
+    a gdy sklepu tam nie ma - COUNTRY. Numery sklepow IKEA sa unikalne
+    miedzy krajami, wiec numer wystarcza."""
+    store_id = str(store_id)
+    for ref in STORE_IDS:
+        country, ref_id = store_ref_parts(ref)
+        if same_store_number(ref_id, store_id):
+            return country
+    return COUNTRY
+
+
+def same_store_number(a, b) -> bool:
+    """'066' i '66' to ten sam sklep (IKEA podaje niektore numery z zerami)."""
+    a, b = str(a), str(b)
+    if a == b:
+        return True
+    return a.isdigit() and b.isdigit() and int(a) == int(b)
+
+
+def store_key_for_api_store_id(store_id) -> str:
+    """Klucz z STORE_IDS dla numeru sklepu z API (patrz country_for_api_store_id())."""
+    for ref in STORE_IDS:
+        if same_store_number(store_ref_parts(ref)[1], store_id):
+            return str(ref)
+    return store_key(COUNTRY, store_id)
+
+
+def max_price_for_currency(currency):
+    """Limit ceny dla waluty oferty: MAX_PRICE_<WALUTA>, a bez niego MAX_PRICE."""
+    if currency is not None:
+        limit = MAX_PRICE_BY_CURRENCY.get(str(currency).upper())
+        if limit is not None:
+            return limit
+    return MAX_PRICE
 
 
 def normalize_text(s: str) -> str:
@@ -876,7 +1133,7 @@ def initialize_runtime() -> None:
     global ALERT_EXISTING_ON_FIRST_RUN, SMTP_MODE, VERIFY_TLS
     global RUN_MODE, CHECK_INTERVAL_SECONDS, TELEGRAM_POLL_INTERVAL_SECONDS
     global TELEGRAM_LONG_POLL_SECONDS, HEALTH_ALERT_AFTER_CYCLES, CHECK_HOURS
-    global STORE_URL_SLUGS
+    global STORE_URL_SLUGS, COUNTRY, COUNTRY_LANGUAGES, MAX_PRICE_BY_CURRENCY
     global SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS, EMAIL_FROM, USE_AUTH
     global EMAIL_ENABLED, EMAIL_TO
     global TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, TELEGRAM_ENABLED, TELEGRAM_BOT_USERNAME
@@ -885,8 +1142,12 @@ def initialize_runtime() -> None:
 
     ENV = load_env_file(CONFIG_FILE)
 
+    # Kraj przed sklepami: od niego zalezy znaczenie numeru bez przedrostka.
+    COUNTRY_LANGUAGES = parse_country_languages(ENV.get("COUNTRY_LANGUAGES"))
+    COUNTRY = parse_country(ENV.get("COUNTRY"))
+
     # BASE_* tylko zasiewaja dynamiczny stan przy pierwszym uruchomieniu.
-    BASE_STORE_IDS = parse_list(ENV.get("STORE_IDS"), ["294"])
+    BASE_STORE_IDS = parse_store_ids_setting(ENV.get("STORE_IDS"))
     BASE_SEARCH_TERMS = parse_list(ENV.get("SEARCH_TERMS"), ["Stall"])
     BASE_SEARCH_ARTICLE_NUMBERS = normalize_article_numbers(
         parse_list(ENV.get("SEARCH_ARTICLE_NUMBERS"), [])
@@ -896,6 +1157,7 @@ def initialize_runtime() -> None:
         ENV.get("MIN_DISCOUNT_PERCENT"), "MIN_DISCOUNT_PERCENT", allow_percent=True
     )
     MAX_PRICE = parse_optional_non_negative_number(ENV.get("MAX_PRICE"), "MAX_PRICE")
+    MAX_PRICE_BY_CURRENCY = parse_max_prices_by_currency(ENV)
     KEYWORDS_EXCLUDE = parse_list(ENV.get("KEYWORDS_EXCLUDE"), [])
     MATCH_WHOLE_WORDS = parse_bool(ENV.get("MATCH_WHOLE_WORDS"), False)
 
@@ -987,20 +1249,161 @@ def initialize_runtime() -> None:
     SEARCH_TERMS = DYNAMIC_STATE["search_terms"]
     SEARCH_ARTICLE_NUMBERS = DYNAMIC_STATE["search_article_numbers"]
     STORE_IDS = DYNAMIC_STATE["store_ids"]
+    if isinstance(STORE_IDS, list):
+        canonical = canonical_store_ids(STORE_IDS)
+        if canonical != STORE_IDS:
+            # Np. 'PL:294' wpisane recznie w pliku - zapisujemy jedna postac.
+            STORE_IDS = canonical
+            DYNAMIC_STATE["store_ids"] = STORE_IDS
+            save_dynamic_state(DYNAMIC_STATE)
     NORMALIZED_TERMS = [normalize_text(t) for t in SEARCH_TERMS]
     WHOLE_WORD_TERM_PATTERNS = compile_whole_word_patterns(NORMALIZED_TERMS)
     NORMALIZED_EXCLUDE = [normalize_text(t) for t in KEYWORDS_EXCLUDE]
 
 
-def store_display_name(store_id) -> str:
-    """Nazwa z KNOWN_STORES bez przedrostka "IKEA " albo "Sklep <ID>"."""
-    info = KNOWN_STORES.get(str(store_id))
-    if not info:
-        return f"Sklep {store_id}"
-    name = info["name"]
-    if name.startswith("IKEA "):
-        name = name[len("IKEA "):]
+def _strip_ikea_prefix(name: str) -> str:
+    return name[len("IKEA "):] if name.startswith("IKEA ") else name
+
+
+def store_display_name(store_id, country=None) -> str:
+    """Nazwa sklepu bez przedrostka "IKEA " albo "Sklep <numer>"; sklep spoza
+    COUNTRY dostaje kod kraju, np. "Berlin-Lichtenberg (DE)". store_id to
+    klucz z STORE_IDS ("de:324") albo numer z API razem z country."""
+    if country is None:
+        country, number = store_ref_parts(store_id)
+    else:
+        country, number = str(country).lower(), str(store_id)
+    info = BUILTIN_STORES.get(country, {}).get(number)
+    if info:
+        name = _strip_ikea_prefix(info["name"])
+    else:
+        name = (cached_store_catalog(country) or {}).get(number)
+        name = _strip_ikea_prefix(name) if name else f"Sklep {number}"
+    if country != COUNTRY:
+        name += f" ({country.upper()})"
     return name
+
+
+# ---------------- LISTY SKLEPOW Z IKEA.COM ----------------
+# {kraj: {"fetched_at": czas, "stores": {numer: nazwa}}} - w pamieci i w
+# STORE_CATALOG_FILE. None = jeszcze nie wczytane z dysku.
+STORE_CATALOG_CACHE = None
+
+
+def parse_store_catalog(data) -> dict:
+    """Lista sklepow z ikea.com -> {numer: nazwa}; pomija ukryte sklepy i
+    wpisy bez numeru albo nazwy. Inny format niz lista -> ValueError."""
+    if not isinstance(data, list):
+        raise ValueError("lista sklepow nie jest tablica JSON")
+    stores = {}
+    for raw in data:
+        if not isinstance(raw, dict) or raw.get("hideStore") is True:
+            continue
+        number = raw.get("id")
+        if isinstance(number, int) and not isinstance(number, bool):
+            number = str(number)
+        if not isinstance(number, str) or not number.isdigit():
+            continue
+        name = next(
+            (
+                raw[field].strip() for field in ("name", "displayName", "displayNameAlternate")
+                if isinstance(raw.get(field), str) and raw[field].strip()
+            ),
+            None,
+        )
+        if name:
+            stores[number] = name[:100]
+    return stores
+
+
+def load_store_catalog_cache() -> dict:
+    """STORE_CATALOG_FILE w pamieci (wczytany raz); nieczytelny plik albo
+    zle wpisy sa pomijane - lista zostanie pobrana ponownie."""
+    global STORE_CATALOG_CACHE
+    if STORE_CATALOG_CACHE is not None:
+        return STORE_CATALOG_CACHE
+    cache = {}
+    try:
+        with open(STORE_CATALOG_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        data = {}
+    except (OSError, ValueError) as exc:
+        log(f"Blad odczytu {STORE_CATALOG_FILE}: {exception_text(exc)}", to_stderr=True)
+        data = {}
+    if isinstance(data, dict):
+        for country, entry in data.items():
+            if not isinstance(entry, dict) or not isinstance(entry.get("stores"), dict):
+                continue
+            stores = {
+                str(number): name for number, name in entry["stores"].items()
+                if str(number).isdigit() and isinstance(name, str)
+            }
+            cache[str(country).lower()] = {
+                "fetched_at": _finite_float_or_none(entry.get("fetched_at")),
+                "stores": stores,
+            }
+    STORE_CATALOG_CACHE = cache
+    return cache
+
+
+def cached_store_catalog(country) -> "dict | None":
+    """Zapisana lista sklepow kraju (bez wzgledu na wiek) albo None."""
+    entry = load_store_catalog_cache().get(str(country).lower())
+    return entry["stores"] if entry else None
+
+
+def fetch_store_catalog(country) -> dict:
+    """Pobiera liste sklepow kraju z ikea.com (osobna, krotka sesja). Blad
+    HTTP, zly format albo pusta lista -> RuntimeError."""
+    url = STORE_CATALOG_URL.format(
+        country=country, language=market_language(country) or "en"
+    )
+    headers = {
+        "accept-language": accept_language_header(country),
+        "referer": f"https://www.ikea.com/{ikea_site_path(country)}/",
+        "sec-fetch-site": "same-origin",
+    }
+    with new_http_session() as session:
+        resp = session.get(url, headers=headers, timeout=REQUEST_TIMEOUT)
+    if resp.status_code != 200:
+        raise RuntimeError(f"lista sklepow IKEA ({country.upper()}): HTTP {resp.status_code}")
+    try:
+        stores = parse_store_catalog(resp.json())
+    except ValueError as exc:
+        raise RuntimeError(
+            f"lista sklepow IKEA ({country.upper()}): {exception_text(exc)}"
+        ) from None
+    if not stores:
+        raise RuntimeError(f"lista sklepow IKEA ({country.upper()}) jest pusta")
+    return stores
+
+
+def get_store_catalog(country, now=None) -> tuple:
+    """(sklepy, blad): lista sklepow kraju z pamieci, gdy ma mniej niz
+    STORE_CATALOG_MAX_AGE_SECONDS, inaczej pobrana z ikea.com i zapisana.
+    Gdy pobranie sie nie uda (albo trwa backoff po 403/429 - wtedy bez
+    zapytania), zwraca starsza zapisana liste albo None i opis bledu."""
+    country = str(country).lower()
+    now = time.time() if now is None else now
+    cache = load_store_catalog_cache()
+    entry = cache.get(country)
+    if entry and entry["fetched_at"] is not None and 0 <= now - entry["fetched_at"] < STORE_CATALOG_MAX_AGE_SECONDS:
+        return entry["stores"], None
+    stale = entry["stores"] if entry else None
+    if blocking_backoff_active() is not None:
+        return stale, "IKEA ograniczyla zapytania (backoff po HTTP 403/429)"
+    try:
+        stores = fetch_store_catalog(country)
+    except Exception as exc:
+        log(f"Nie udalo sie pobrac listy sklepow ({country}): {exception_text(exc)}", to_stderr=True)
+        return stale, sanitize_error_description(exception_text(exc))
+    cache[country] = {"fetched_at": now, "stores": stores}
+    try:
+        atomic_write_json(STORE_CATALOG_FILE, cache)
+    except OSError as exc:
+        log(f"Blad zapisu {STORE_CATALOG_FILE}: {exception_text(exc)}", to_stderr=True)
+    return stores, None
 
 
 # ---------------- SESJA HTTP (impersonate + naglowki) ----------------
@@ -1078,24 +1481,31 @@ def parse_retry_after_header(raw_value) -> "float | None":
 
 def fetch_page_with_retry(store_id: str, page: int) -> dict:
     """Jedna strona ofert sklepu przez sesje biezacego cyklu (patrz
-    fetch_all_offers() i new_http_session())."""
+    fetch_all_offers() i new_http_session()). store_id to klucz z STORE_IDS
+    ("294" albo "de:324"): do API idzie sam numer i jezyk kraju sklepu."""
     session = CURRENT_HTTP_SESSION
     if session is None:
         raise RuntimeError(
             "Brak sesji HTTP - fetch_page_with_retry() dziala tylko w ramach "
             "fetch_all_offers()."
         )
+    country, number = store_ref_parts(store_id)
     params = {
-        "languageCode": "pl",
+        "languageCode": market_language(country) or "en",
         "size": PAGE_SIZE,
-        "storeIds": store_id,
+        "storeIds": number,
         "page": str(page),
     }
+    request_kwargs = {"params": params, "timeout": REQUEST_TIMEOUT}
+    accept_language = accept_language_header(country)
+    if accept_language != REQUEST_HEADERS["accept-language"]:
+        # Naglowki sa na sesji; dla sklepu z innego kraju zmieniamy tylko jezyk.
+        request_kwargs["headers"] = {"accept-language": accept_language}
 
     last_error = None
     for attempt in range(MAX_RETRIES + 1):
         try:
-            resp = session.get(API_URL, params=params, timeout=REQUEST_TIMEOUT)
+            resp = session.get(API_URL, **request_kwargs)
         except Exception as exc:
             last_error = exc
         else:
@@ -1197,20 +1607,144 @@ def fetch_all_offers() -> tuple:
     global CURRENT_HTTP_SESSION
     all_content = []
     store_errors = {}
+    stores_with_offers = []
     with new_http_session() as session:
         CURRENT_HTTP_SESSION = session
         try:
             for i, store_id in enumerate(STORE_IDS):
                 try:
-                    all_content.extend(fetch_store_offers(store_id))
+                    store_content = fetch_store_offers(store_id)
+                    all_content.extend(store_content)
+                    if store_content:
+                        stores_with_offers.append(store_id)
                 except Exception as exc:
                     log(f"Blad pobierania sklepu {store_id}: {exc}", to_stderr=True)
                     store_errors[store_id] = exc
                 if i < len(STORE_IDS) - 1:
                     time.sleep(random.uniform(*STORE_JITTER_RANGE))
+            # Tylko gdy IKEA nie blokuje - inaczej kolejne zapytania pogarszaja sprawe.
+            if not any(isinstance(exc, BlockedByServerError) for exc in store_errors.values()):
+                learn_store_slugs(stores_with_offers)
         finally:
             CURRENT_HTTP_SESSION = None
     return all_content, store_errors
+
+
+# ---------------- SLUGI SKLEPOW Z API (linki rezerwacji) ----------------
+# {klucz sklepu: {"slug": slug albo None, "checked_at": czas}} - w pamieci
+# i w STORE_SLUGS_FILE. None = jeszcze nie wczytane z dysku.
+STORE_SLUG_CACHE = None
+
+
+def load_store_slug_cache() -> dict:
+    """STORE_SLUGS_FILE w pamieci (wczytany raz); zle wpisy sa pomijane."""
+    global STORE_SLUG_CACHE
+    if STORE_SLUG_CACHE is not None:
+        return STORE_SLUG_CACHE
+    cache = {}
+    try:
+        with open(STORE_SLUGS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        data = {}
+    except (OSError, ValueError) as exc:
+        log(f"Blad odczytu {STORE_SLUGS_FILE}: {exception_text(exc)}", to_stderr=True)
+        data = {}
+    if isinstance(data, dict):
+        for key, entry in data.items():
+            if not isinstance(entry, dict):
+                continue
+            slug = entry.get("slug")
+            cache[str(key)] = {
+                "slug": slug if isinstance(slug, str) and slug else None,
+                "checked_at": _finite_float_or_none(entry.get("checked_at")),
+            }
+    STORE_SLUG_CACHE = cache
+    return cache
+
+
+def learned_store_slug(key) -> "str | None":
+    entry = load_store_slug_cache().get(str(key))
+    return entry["slug"] if entry else None
+
+
+def store_needs_slug_lookup(key, now=None) -> bool:
+    """Czy trzeba poznac slug sklepu z API: brak go w STORE_URL_SLUGS, na
+    wbudowanej liscie i w STORE_SLUGS_FILE, a ostatnia proba byla dawno."""
+    country, number = store_ref_parts(key)
+    if resolve_store_slug(number, country):
+        return False
+    entry = load_store_slug_cache().get(str(key))
+    if not entry or entry["checked_at"] is None:
+        return True
+    now = time.time() if now is None else now
+    return not 0 <= now - entry["checked_at"] < STORE_SLUG_RETRY_SECONDS
+
+
+def extract_store_slug(data) -> "str | None":
+    """Slug sklepu z pierwszego linku oferty w odpowiedzi OFFERS_PUBLIC_URL
+    (bez kodowania %, np. 'wrocław'); brak linku -> None."""
+    content = data.get("content") if isinstance(data, dict) else None
+    if not isinstance(content, list):
+        return None
+    for item in content:
+        url = item.get("url") if isinstance(item, dict) else None
+        if not isinstance(url, str) or not url.startswith("https://www.ikea.com/"):
+            continue
+        match = STORE_SLUG_FROM_URL_PATTERN.search(url)
+        if match:
+            slug = urllib.parse.unquote(match.group(1)).strip()
+            if slug and len(slug) <= 100:
+                return slug
+    return None
+
+
+def fetch_store_slug(key) -> "str | None":
+    """Jedno zapytanie do OFFERS_PUBLIC_URL przez sesje biezacego cyklu.
+    Blad HTTP albo polaczenia -> RuntimeError."""
+    session = CURRENT_HTTP_SESSION
+    if session is None:
+        raise RuntimeError("Brak sesji HTTP - fetch_store_slug() dziala tylko w ramach fetch_all_offers().")
+    country, number = store_ref_parts(key)
+    url = OFFERS_PUBLIC_URL.format(country=country, language=market_language(country) or "en")
+    kwargs = {"params": {"size": "5", "stores": number, "page": "0"}, "timeout": REQUEST_TIMEOUT}
+    accept_language = accept_language_header(country)
+    if accept_language != REQUEST_HEADERS["accept-language"]:
+        kwargs["headers"] = {"accept-language": accept_language}
+    resp = session.get(url, **kwargs)
+    if resp.status_code != 200:
+        raise RuntimeError(f"HTTP {resp.status_code}")
+    return extract_store_slug(resp.json())
+
+
+def learn_store_slugs(store_keys, now=None) -> None:
+    """Poznaje slugi sklepow (z ofertami w tym cyklu), ktorych skrypt jeszcze
+    nie zna, i zapisuje je w STORE_SLUGS_FILE. Dodatek do linkow: blad jest
+    tylko logowany, przerywa dalsze proby w tym cyklu i nie wplywa na wynik
+    sprawdzenia ofert."""
+    now = time.time() if now is None else now
+    pending = [key for key in store_keys if store_needs_slug_lookup(key, now)]
+    if not pending:
+        return
+    cache = load_store_slug_cache()
+    for key in pending:
+        time.sleep(random.uniform(*STORE_JITTER_RANGE))
+        try:
+            slug = fetch_store_slug(key)
+        except Exception as exc:
+            log(
+                f"Nie udalo sie poznac adresu sklepu {key} dla linkow rezerwacji: "
+                f"{exception_text(exc)} - sprobuje w kolejnym cyklu.",
+                to_stderr=True,
+            )
+            break
+        cache[str(key)] = {"slug": slug, "checked_at": now}
+        if slug:
+            log(f"Sklep {key}: adres dla linkow rezerwacji '{slug}'.")
+    try:
+        atomic_write_json(STORE_SLUGS_FILE, cache)
+    except OSError as exc:
+        log(f"Blad zapisu {STORE_SLUGS_FILE}: {exception_text(exc)}", to_stderr=True)
 
 
 def product_matches_text(product: dict) -> bool:
@@ -1239,27 +1773,49 @@ def product_excluded(product: dict) -> bool:
     return any(term in haystack for term in NORMALIZED_EXCLUDE)
 
 
-def resolve_store_slug(store_id) -> str | None:
-    """Slug sklepu dla linku rezerwacji; STORE_URL_SLUGS ma pierwszenstwo."""
-    slug = STORE_URL_SLUGS.get(str(store_id))
+def resolve_store_slug(store_id, country=None) -> str | None:
+    """Slug sklepu dla linku rezerwacji; STORE_URL_SLUGS ma pierwszenstwo,
+    potem wbudowana lista kraju (BUILTIN_STORES, na razie tylko Polska),
+    na koncu slug poznany z API (learn_store_slugs())."""
+    country = COUNTRY if country is None else str(country).lower()
+    key = store_key(country, store_id)
+    slug = STORE_URL_SLUGS.get(key)
     if slug:
         return slug
-    info = KNOWN_STORES.get(str(store_id))
-    return info["slug"] if info else None
+    info = BUILTIN_STORES.get(country, {}).get(str(store_id))
+    if info:
+        return info["slug"]
+    # API moze podac numer bez zer wiodacych ('66' zamiast '066').
+    return learned_store_slug(key) or learned_store_slug(store_key_for_api_store_id(store_id))
 
 
-def build_offer_reservation_link(store_id, offer_number) -> str | None:
+def build_offer_reservation_link(store_id, offer_number, country=None) -> str | None:
     """Link do oferty: .../second-hand/buy-from-ikea/#/<slug>/<offerNumber>.
     "+" (separator spacji w slugu) zostaje niezakodowany, polskie znaki sa
-    kodowane. Bez offer_number lub sluga -> None (zamiast mylacego linku)."""
+    kodowane. Bez offer_number lub sluga -> None (zamiast mylacego linku).
+    store_id to numer sklepu z API, country - jego kraj (domyslnie COUNTRY)."""
     if not offer_number:
         return None
-    slug = resolve_store_slug(store_id)
+    country = COUNTRY if country is None else str(country).lower()
+    slug = resolve_store_slug(store_id, country)
     if not slug:
         return None
     encoded_slug = urllib.parse.quote(str(slug), safe="+")
     encoded_offer = urllib.parse.quote(str(offer_number), safe="+")
-    return f"https://www.ikea.com/pl/pl/second-hand/buy-from-ikea/#/{encoded_slug}/{encoded_offer}"
+    return f"{second_hand_page_url(country)}#/{encoded_slug}/{encoded_offer}"
+
+
+def offer_country(offer: dict) -> str:
+    """Kraj oferty; oferty zapisane przez starsza wersje (bez pola) - COUNTRY."""
+    country = offer.get("country")
+    if isinstance(country, str) and COUNTRY_CODE_PATTERN.fullmatch(country):
+        return country.lower()
+    return COUNTRY
+
+
+def offer_store_name(offer: dict) -> str:
+    """Nazwa sklepu oferty (albo wspolnych pol grupy ofert)."""
+    return store_display_name(offer.get("store_id"), offer_country(offer))
 
 
 def calc_discount_percent(price, original_price):
@@ -1280,6 +1836,8 @@ def flatten_matching_offers(content: list) -> list:
         original_price = product.get("originalPrice")
         article_numbers = product.get("articleNumbers")
         store_id = product.get("storeId")
+        country = country_for_api_store_id(store_id)
+        max_price = max_price_for_currency(product.get("currency"))
 
         for offer in product.get("offers", []):
             price = offer.get("price")
@@ -1288,12 +1846,12 @@ def flatten_matching_offers(content: list) -> list:
             if MIN_DISCOUNT_PERCENT is not None:
                 if discount_percent is None or discount_percent < MIN_DISCOUNT_PERCENT:
                     continue
-            if MAX_PRICE is not None:
-                if price is None or price > MAX_PRICE:
+            if max_price is not None:
+                if price is None or price > max_price:
                     continue
 
             offer_number = offer.get("offerNumber")
-            reservation_link = build_offer_reservation_link(store_id, offer_number)
+            reservation_link = build_offer_reservation_link(store_id, offer_number, country)
 
             result.append({
                 "offer_uuid": offer.get("offerUuid"),
@@ -1311,6 +1869,7 @@ def flatten_matching_offers(content: list) -> list:
                 "additional_info": offer.get("additionalInfo"),
                 "hero_image": product.get("heroImage"),
                 "store_id": store_id,
+                "country": country,
                 "reservation_link": reservation_link,
             })
     return result
@@ -1334,6 +1893,7 @@ def _offer_group_key(o: dict) -> tuple:
         o.get("additional_info"),
         o.get("hero_image"),
         o.get("store_id"),
+        o.get("country"),
     )
 
 
@@ -1360,6 +1920,7 @@ def group_offers_for_notification(offers: list) -> list:
                     "additional_info": o.get("additional_info"),
                     "hero_image": o.get("hero_image"),
                     "store_id": o.get("store_id"),
+                    "country": o.get("country"),
                 },
                 "items": [],
             }
@@ -1407,7 +1968,7 @@ def _write_seen_state(seen: set, pending: dict) -> None:
 # Pola oferty w LAST_MATCHES_FILE - tylko to, czego potrzebuje /oferty.
 LAST_MATCHES_TEXT_FIELDS = (
     "title", "description", "currency", "condition", "store_id",
-    "offer_number", "reservation_link", "offer_uuid",
+    "offer_number", "reservation_link", "offer_uuid", "country",
 )
 LAST_MATCHES_NUMBER_FIELDS = ("price", "original_price", "discount_percent")
 
@@ -1490,7 +2051,7 @@ def format_offer_group_email(group: dict) -> str:
         f"Powod przeceny: {s.get('reason_discount', '')}",
         f"Info: {s.get('additional_info', '')}",
         f"Numer artykulu: {', '.join(s.get('article_numbers') or [])}",
-        f"Sklep (storeId): {s['store_id']} - {store_display_name(s['store_id'])}",
+        f"Sklep (storeId): {s['store_id']} - {offer_store_name(s)}",
         f"Zdjecie: {s.get('hero_image', '')}",
     ]
     items = group["items"]
@@ -1542,10 +2103,12 @@ def send_email(new_offers) -> None:
     subject = f"IKEA Okazje: nowa oferta - {titles}"
 
     blocks = [format_offer_group_email(g) for g in groups]
+    countries = sorted({offer_country(o) for o in new_offers}) or [COUNTRY]
     body = (
         "Znaleziono nowe oferty dla: " + ", ".join(SEARCH_TERMS) + "\n\n"
         + "\n\n".join(blocks)
-        + "\n\nSprawdz strone:\nhttps://www.ikea.com/pl/pl/second-hand/buy-from-ikea/"
+        + "\n\nSprawdz strone:\n"
+        + "\n".join(second_hand_page_url(country) for country in countries)
     )
 
     deliver_email_message(subject, body)
@@ -1605,7 +2168,7 @@ def _format_meta_line_telegram(shared: dict) -> str:
     original_price_txt = escape_html(str(shared["original_price"])) if shared.get("original_price") is not None else "n/d"
     discount_txt = f"{shared['discount_percent']}%" if shared.get("discount_percent") is not None else "n/d"
     if shared.get("store_id"):
-        store_name = escape_html(store_display_name(shared["store_id"]))
+        store_name = escape_html(offer_store_name(shared))
     else:
         store_name = "brak"
 
@@ -2511,7 +3074,10 @@ def format_status_message() -> str:
     if MIN_DISCOUNT_PERCENT is not None:
         lines.append(f"Min. rabat: {MIN_DISCOUNT_PERCENT}%")
     if MAX_PRICE is not None:
-        lines.append(f"Maks. cena: {MAX_PRICE}")
+        label = "Maks. cena (pozostale waluty)" if MAX_PRICE_BY_CURRENCY else "Maks. cena"
+        lines.append(f"{label}: {MAX_PRICE}")
+    for currency, limit in sorted(MAX_PRICE_BY_CURRENCY.items()):
+        lines.append(f"Maks. cena {escape_html(currency)}: {limit}")
     lines.append(f"Tryb pracy: {escape_html(RUN_MODE)}")
     if CHECK_HOURS is None:
         lines.append("Okno sprawdzania (CHECK_HOURS): bez ograniczen")
@@ -2526,23 +3092,178 @@ def format_status_message() -> str:
     return "\n".join(lines)
 
 
-def format_stores_message() -> str:
+def _active_stores_lines() -> list:
     lines = ["<b>Aktywne sklepy:</b>"]
     if STORE_IDS:
         for sid in STORE_IDS:
             lines.append(f"- {escape_html(store_display_name(sid))} ({escape_html(str(sid))})")
     else:
         lines.append("(brak - monitoring nie pobierze zadnych ofert)")
+    return lines
+
+
+def _other_countries_hint() -> str:
+    return (
+        "Sklepy w innym kraju: /sklepy &lt;kraj&gt; [miasto], np. /sklepy de "
+        f"albo /sklepy de berlin. Kraje: {supported_countries_text()}."
+    )
+
+
+def format_stores_message() -> str:
+    """/sklepy bez argumentu: aktywne sklepy i sklepy kraju COUNTRY."""
+    lines = _active_stores_lines()
     lines.append("")
-    lines.append("<b>Wszystkie dostepne sklepy:</b>")
-    for sid in KNOWN_STORES:
-        lines.append(f"- {store_display_name(sid)} ({sid})")
+    builtin = BUILTIN_STORES.get(COUNTRY)
+    if builtin:
+        lines.append("<b>Wszystkie dostepne sklepy:</b>")
+        for sid in builtin:
+            lines.append(f"- {escape_html(store_display_name(sid))} ({escape_html(sid)})")
+        example_add = next(iter(builtin))
+        lines.append(f"Pelna lista z ikea.com (takze nowe sklepy): /sklepy {escape_html(COUNTRY)}")
+    else:
+        lines.append(
+            f"<b>Sklepy ({escape_html(COUNTRY.upper())}):</b> lista z ikea.com - "
+            f"/sklepy {escape_html(COUNTRY)}"
+        )
+        example_add = "&lt;ID&gt;"
     lines.append("")
     lines.append(
-        "Uzyj /dodajsklep &lt;ID&gt;, np. /dodajsklep 1224, zeby dodac sklep, "
-        "albo /usunsklep &lt;ID&gt;, np. /usunsklep 294, zeby go usunac."
+        f"Uzyj /dodajsklep &lt;ID&gt;, np. /dodajsklep {example_add}, zeby dodac sklep, "
+        "albo /usunsklep &lt;ID&gt;, zeby go usunac. Sklep z innego kraju: "
+        "/dodajsklep de:324."
     )
+    lines.append(_other_countries_hint())
     return "\n".join(lines)
+
+
+def format_country_stores_message(country: str, phrase: str = "") -> str:
+    """/sklepy <kraj> [fraza]: sklepy kraju (wbudowane albo z ikea.com),
+    opcjonalnie tylko te, ktorych nazwa zawiera fraze."""
+    country = country.lower()
+    safe_cc = escape_html(country.upper())
+    builtin = BUILTIN_STORES.get(country) or {}
+    note = None
+    stores, error = get_store_catalog(country)
+    if builtin:
+        # Wbudowana lista zawsze dziala; z ikea.com dochodza nowe sklepy.
+        stores = {**{sid: info["name"] for sid, info in builtin.items()}, **(stores or {})}
+    else:
+        if stores is None:
+            return (
+                f"Nie udalo sie pobrac listy sklepow IKEA ({safe_cc}): "
+                f"{escape_html(error or 'nieznany blad')}. Sprobuj pozniej albo dodaj "
+                f"sklep po numerze: /dodajsklep {escape_html(country)}:&lt;numer&gt;."
+            )
+        if error:
+            note = "Uwaga: lista moze byc nieaktualna (nie udalo sie jej odswiezyc)."
+    wanted = normalize_text(phrase)
+    entries = sorted(
+        (
+            (_strip_ikea_prefix(name), sid) for sid, name in stores.items()
+            if not wanted or wanted in normalize_text(name)
+        ),
+        key=lambda entry: normalize_text(entry[0]),
+    )
+    title = f"<b>Sklepy IKEA ({safe_cc})"
+    title += f", fraza '{escape_html(phrase)}':</b>" if phrase else ":</b>"
+    lines = [title]
+    if note:
+        lines.append(note)
+    if not entries:
+        lines.append("(brak pasujacych sklepow)")
+    example = (
+        escape_html(store_key(country, entries[0][1])) if entries
+        else f"{escape_html(country)}:&lt;numer&gt;"
+    )
+    footer = f"Dodaj: /dodajsklep {example}"
+    # Zapas na wiersz "... i jeszcze N" i pusta linie przed stopka.
+    length = sum(len(line) + 1 for line in lines) + len(footer) + 100
+    shown = 0
+    for name, sid in entries:
+        line = f"- {escape_html(name)} ({escape_html(store_key(country, sid))})"
+        if length + len(line) + 1 > TELEGRAM_SAFE_LIMIT:
+            break
+        lines.append(line)
+        length += len(line) + 1
+        shown += 1
+    if shown < len(entries):
+        lines.append(
+            f"... i jeszcze {len(entries) - shown} - zawez liste, np. "
+            f"/sklepy {escape_html(country)} &lt;miasto&gt;"
+        )
+    lines.append("")
+    lines.append(footer)
+    return "\n".join(lines)
+
+
+def handle_stores_command(arg: str) -> str:
+    """/sklepy [kraj] [fraza] albo /sklepy <fraza> (sklepy kraju COUNTRY)."""
+    if not arg:
+        return format_stores_message()
+    first, _, rest = arg.partition(" ")
+    if COUNTRY_CODE_PATTERN.fullmatch(first) and market_language(first.lower()):
+        return format_country_stores_message(first.lower(), rest.strip())
+    return format_country_stores_message(COUNTRY, arg)
+
+
+def _catalog_number(stores, number: str) -> str:
+    """Numer w postaci z listy sklepow ('66' -> '066'), gdy tam jest."""
+    for candidate in stores or {}:
+        if same_store_number(candidate, number):
+            return candidate
+    return number
+
+
+def handle_add_store_command(arg: str) -> str:
+    """/dodajsklep <numer> albo <kraj>:<numer>. Sklep z wbudowanej listy
+    (Polska) jest sprawdzany bez zapytania do IKEA; inny - z lista z
+    ikea.com. Gdy listy nie da sie pobrac: w kraju z wbudowana lista sklep
+    jest odrzucany, w innym - dodawany z ostrzezeniem."""
+    safe_arg = escape_html(arg)
+    ref = parse_store_ref(arg)
+    if ref is None:
+        return (
+            f"Nieprawidlowy ID sklepu '{safe_arg}' - podaj numer, np. /dodajsklep 1224, "
+            "albo kraj i numer, np. /dodajsklep de:324."
+        )
+    country, number = ref
+    if market_language(country) is None:
+        return (
+            f"Nieznany kraj '{escape_html(country)}'. Kraje: {supported_countries_text()}."
+        )
+    warning = None
+    builtin = BUILTIN_STORES.get(country)
+    if builtin is None or number not in builtin:
+        # Spoza wbudowanej listy (inny kraj albo nowy sklep, np. Bialystok) -
+        # sprawdzamy na liscie z ikea.com, w jej zapisie numeru ('66' -> '066').
+        stores, error = get_store_catalog(country)
+        number = _catalog_number(stores, number)
+        if builtin is not None and number not in (stores or {}):
+            # Kraj z wbudowana lista: bez potwierdzenia nie dodajemy.
+            return f"Nieznany ID sklepu '{safe_arg}'.\n\n" + format_stores_message()
+        if stores is not None and number not in stores:
+            return (
+                f"Nieznany ID sklepu '{safe_arg}' w kraju {escape_html(country.upper())}. "
+                f"Lista: /sklepy {escape_html(country)} [miasto]"
+            )
+        if stores is None:
+            warning = (
+                f"Uwaga: nie udalo sie sprawdzic numeru na liscie sklepow IKEA "
+                f"({escape_html(error or 'nieznany blad')}). Jesli numer jest bledny, "
+                f"nastepne sprawdzenie zglosi blad tego sklepu - usuniesz go przez "
+                f"/usunsklep {escape_html(store_key(country, number))}."
+            )
+    key = store_key(country, number)
+    safe_key = escape_html(key)
+    if key in STORE_IDS:
+        return f"{escape_html(store_display_name(key))} ({safe_key}) juz jest aktywny."
+    STORE_IDS.append(key)
+    DYNAMIC_STATE["store_ids"] = STORE_IDS
+    save_dynamic_state(DYNAMIC_STATE)
+    reply = f"Dodano sklep {escape_html(store_display_name(key))} ({safe_key}) do monitoringu."
+    if warning:
+        reply += "\n\n" + warning
+    return reply
 
 
 def format_help_message() -> str:
@@ -2552,8 +3273,8 @@ def format_help_message() -> str:
         "/usun &lt;slowo&gt; - usun slowo kluczowe\n"
         "/numer &lt;nr&gt; - dodaj numer artykulu\n"
         "/usunnumer &lt;nr&gt; - usun numer artykulu\n"
-        "/sklepy - pokaz aktywne i dostepne sklepy\n"
-        "/dodajsklep &lt;ID&gt; - dodaj sklep do monitoringu\n"
+        "/sklepy [kraj] [miasto] - pokaz aktywne i dostepne sklepy, np. /sklepy de\n"
+        "/dodajsklep &lt;ID&gt; - dodaj sklep do monitoringu (z innego kraju: de:324)\n"
         "/usunsklep &lt;ID&gt; - usun sklep z monitoringu\n"
         "/status - pokaz aktualny monitoring i stan sprawdzania\n"
         "/oferty - dopasowania z ostatniego sprawdzenia\n"
@@ -2622,26 +3343,18 @@ def handle_command(cmd: str, arg: str) -> str:
         return f"Usunieto numer '{safe_arg}'. Aktualna lista: {escape_html(', '.join(SEARCH_ARTICLE_NUMBERS)) or '(brak)'}"
 
     if cmd in ("/sklepy", "/stores"):
-        return format_stores_message()
+        return handle_stores_command(arg)
 
     if cmd in ("/dodajsklep", "/addstore"):
         if not arg:
             return "Podaj ID sklepu, np. /dodajsklep 1224\n\n" + format_stores_message()
-        store_id = arg
-        safe_store_id = escape_html(store_id)
-        if store_id not in KNOWN_STORES:
-            return f"Nieznany ID sklepu '{safe_store_id}'.\n\n" + format_stores_message()
-        if store_id in STORE_IDS:
-            return f"{escape_html(store_display_name(store_id))} ({safe_store_id}) juz jest aktywny."
-        STORE_IDS.append(store_id)
-        DYNAMIC_STATE["store_ids"] = STORE_IDS
-        save_dynamic_state(DYNAMIC_STATE)
-        return f"Dodano sklep {escape_html(store_display_name(store_id))} ({safe_store_id}) do monitoringu."
+        return handle_add_store_command(arg)
 
     if cmd in ("/usunsklep", "/removestore"):
         if not arg:
             return "Podaj ID sklepu do usuniecia, np. /usunsklep 294"
-        store_id = arg
+        ref = parse_store_ref(arg)
+        store_id = store_key(*ref) if ref is not None and arg not in STORE_IDS else arg
         safe_store_id = escape_html(store_id)
         if store_id not in STORE_IDS:
             return f"Sklep '{safe_store_id}' nie jest aktywny."

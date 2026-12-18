@@ -1,7 +1,7 @@
 #!/bin/sh
 # Jedno uruchomienie ikea_okazje.py w WSL, wywolywane z Harmonogramu zadan
-# Windows przez wsl.exe (README, sekcja "WSL"). Uzywa tej samej blokady
-# flock co cron/systemd z README, a stdout i stderr dopisuje do logu.
+# Windows przez wsl.exe (docs/zaawansowane.md, sekcja "WSL"). Uzywa tej
+# samej blokady flock co cron i systemd, a stdout i stderr dopisuje do logu.
 #
 # Zmienne do nadpisania (opcjonalnie):
 #   IKEA_OKAZJE_PYTHON - interpreter; domyslnie .venv z repo, a bez niego

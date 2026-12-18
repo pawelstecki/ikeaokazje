@@ -10,7 +10,7 @@ WorkingDirectory=/home/TWOJ_UZYTKOWNIK
 # RUN_MODE=daemon ustaw w ~/.config/ikea-okazje.env, NIE tutaj -
 # Environment=RUN_MODE nic nie zmieni, skrypt czyta RUN_MODE tylko z .env.
 Environment=PYTHONUNBUFFERED=1
-# Ten sam plik blokady co w cronie i przy recznym uruchomieniu (README).
+# Ten sam plik blokady co w cronie i przy recznym uruchomieniu (docs/zaawansowane.md).
 # Gdy blokada jest zajeta, flock -n od razu wychodzi z kodem 75 (-E 75),
 # a RestartPreventExitStatus nie restartuje wtedy uslugi - dziala juz
 # inna kopia. Kod 78 to blad konfiguracji (.env): usluga konczy sie jako

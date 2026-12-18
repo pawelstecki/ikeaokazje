@@ -52,6 +52,31 @@ import ikea_okazje as ik  # noqa: E402
 ik.initialize_runtime()
 
 
+class _OfflineSession:
+    """Zamiast prawdziwej sesji curl_cffi: zaden test nie moze wyslac
+    zapytania do IKEA, takze gdy nowy kod (np. poznawanie slugow sklepow)
+    zapyta o cos, czego test nie zamockowal. Testy, ktore sprawdzaja sesje,
+    nadpisuja ik.requests.Session wlasnym mockiem."""
+
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def get(self, *args, **kwargs):
+        raise OSError("brak sieci w testach")
+
+    def close(self):
+        pass
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        self.close()
+
+
+mock.patch.object(ik.requests, "Session", _OfflineSession).start()
+
+
 def _make_isolated_home(env_file_contents=None):
     """Tworzy nowy, izolowany katalog HOME (osobny od _TEST_HOME powyzej),
     opcjonalnie z plikiem ~/.config/ikea-okazje.env. Gdy env_file_contents
@@ -4202,7 +4227,7 @@ class TestTelegramSplittingSafeLimitAndEdgeCases(unittest.TestCase):
             ],
             "heroImage": None,
         }
-        def fake_link(sid, onum):
+        def fake_link(sid, onum, country=None):
             if onum == "103":
                 return "http://link3" + ("z" * 4000)
             return f"http://link/{onum}"
@@ -6771,8 +6796,9 @@ class TestLastMatchesWrittenByCycle(_CycleTestCase):
         self.assertEqual(set(offer), {
             "title", "description", "price", "currency", "original_price",
             "discount_percent", "condition", "store_id", "offer_number",
-            "reservation_link", "offer_uuid",
+            "reservation_link", "offer_uuid", "country",
         })
+        self.assertEqual(offer["country"], "pl")
         self.assertEqual(offer["title"], "Stol <drewniany>")
         self.assertEqual(offer["offer_uuid"], "u1")
         self.assertEqual(offer["price"], 100)
@@ -7899,6 +7925,651 @@ class TestMatchWholeWords(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, msg=result.stderr)
         self.assertIn("OK", result.stdout)
+
+
+
+# ---------------- Sklepy z wielu krajow ----------------
+
+
+def _intl_product(uuid, store_id="324", currency="EUR", price=100, offer_number="555"):
+    return {
+        "title": "Stall",
+        "description": "szafka na buty",
+        "originalPrice": 200,
+        "articleNumbers": ["12345678"],
+        "currency": currency,
+        "storeId": store_id,
+        "offers": [{
+            "offerUuid": uuid,
+            "offerNumber": offer_number,
+            "price": price,
+            "productConditionTitle": "Wie neu",
+        }],
+        "heroImage": None,
+    }
+
+
+class _CountryTestCase(unittest.TestCase):
+    """Wspolne ustawienia: COUNTRY=pl, sklepy z Polski i Niemiec, pusta
+    pamiec list sklepow i plik list sklepow w katalogu tymczasowym."""
+
+    def setUp(self):
+        self._tmp = tempfile.mkdtemp(prefix="ikea_okazje_intl_")
+        patches = [
+            mock.patch.object(ik, "COUNTRY", "pl"),
+            mock.patch.object(ik, "COUNTRY_LANGUAGES", {}),
+            mock.patch.object(ik, "STORE_IDS", ["294", "de:324"]),
+            mock.patch.object(ik, "STORE_URL_SLUGS", {}),
+            mock.patch.object(ik, "MAX_PRICE", None),
+            mock.patch.object(ik, "MAX_PRICE_BY_CURRENCY", {}),
+            mock.patch.object(ik, "MIN_DISCOUNT_PERCENT", None),
+            mock.patch.object(ik, "STORE_CATALOG_CACHE", {}),
+            mock.patch.object(
+                ik, "STORE_CATALOG_FILE", os.path.join(self._tmp, "stores.json")
+            ),
+            mock.patch.object(ik, "blocking_backoff_active", return_value=None),
+        ]
+        for patcher in patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def set_catalog(self, country, stores, fetched_at=None):
+        ik.STORE_CATALOG_CACHE[country] = {
+            "fetched_at": time.time() if fetched_at is None else fetched_at,
+            "stores": stores,
+        }
+
+
+class TestStoreRefs(_CountryTestCase):
+    def test_parse_store_ref_variants(self):
+        self.assertEqual(ik.parse_store_ref("294"), ("pl", "294"))
+        self.assertEqual(ik.parse_store_ref("de:324"), ("de", "324"))
+        self.assertEqual(ik.parse_store_ref(" DE:324 "), ("de", "324"))
+        self.assertEqual(ik.parse_store_ref("de 324"), ("de", "324"))
+        self.assertIsNone(ik.parse_store_ref("Wroclaw"))
+        self.assertIsNone(ik.parse_store_ref("deu:324"))
+
+    def test_store_key_is_bare_number_for_default_country(self):
+        self.assertEqual(ik.store_key("pl", "294"), "294")
+        self.assertEqual(ik.store_key("PL", "294"), "294")
+        self.assertEqual(ik.store_key("de", "324"), "de:324")
+        with mock.patch.object(ik, "COUNTRY", "de"):
+            self.assertEqual(ik.store_key("de", "324"), "324")
+            self.assertEqual(ik.store_key("pl", "294"), "pl:294")
+            self.assertEqual(ik.parse_store_ref("324"), ("de", "324"))
+
+    def test_canonical_store_ids(self):
+        self.assertEqual(
+            ik.canonical_store_ids(["PL:294", "294", "DE:324", "de 324", "dziwny"]),
+            ["294", "de:324", "dziwny"],
+        )
+
+    def test_site_urls_follow_country_language(self):
+        self.assertEqual(
+            ik.second_hand_page_url("de"),
+            "https://www.ikea.com/de/de/second-hand/buy-from-ikea/",
+        )
+        self.assertEqual(ik.ikea_site_path("cz"), "cz/cs")
+        self.assertEqual(ik.accept_language_header("pl"), ik.REQUEST_HEADERS["accept-language"])
+        with mock.patch.object(ik, "COUNTRY_LANGUAGES", {"ch": "fr"}):
+            self.assertEqual(ik.ikea_site_path("ch"), "ch/fr")
+            self.assertEqual(ik.accept_language_header("ch"), "fr-CH,fr;q=0.8")
+
+    def test_country_for_api_store_id(self):
+        self.assertEqual(ik.country_for_api_store_id("324"), "de")
+        self.assertEqual(ik.country_for_api_store_id(294), "pl")
+        self.assertEqual(ik.country_for_api_store_id("999"), "pl")
+
+
+class TestCountryConfigParsing(_CountryTestCase):
+    def test_parse_country(self):
+        self.assertEqual(ik.parse_country(None), "pl")
+        self.assertEqual(ik.parse_country(" DE "), "de")
+        for bad in ("xx", "pol", "1"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ik.ConfigError):
+                    ik.parse_country(bad)
+
+    def test_country_languages_add_unknown_country(self):
+        with mock.patch.object(ik, "COUNTRY_LANGUAGES", ik.parse_country_languages("xx:en, CH:FR")):
+            self.assertEqual(ik.COUNTRY_LANGUAGES, {"xx": "en", "ch": "fr"})
+            self.assertEqual(ik.parse_country("xx"), "xx")
+            self.assertIn("xx", ik.supported_countries())
+
+    def test_country_languages_rejects_bad_entry(self):
+        for bad in ("ch", "ch:", "che:fr", "ch:fra"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(ik.ConfigError):
+                    ik.parse_country_languages(bad)
+
+    def test_store_ids_setting(self):
+        self.assertEqual(
+            ik.parse_store_ids_setting("294, de:324, PL:294, cz:408"),
+            ["294", "de:324", "cz:408"],
+        )
+        self.assertEqual(ik.parse_store_ids_setting(""), ["294"])
+        with self.assertRaises(ik.ConfigError):
+            ik.parse_store_ids_setting("294,xx:1")
+
+    def test_max_prices_by_currency(self):
+        env = {"MAX_PRICE": "300", "MAX_PRICE_EUR": "80", "MAX_PRICE_czk": "1999,50",
+               "MAX_PRICE_USD": ""}
+        self.assertEqual(ik.parse_max_prices_by_currency(env), {"EUR": 80, "CZK": 1999.5})
+        with self.assertRaises(ik.ConfigError):
+            ik.parse_max_prices_by_currency({"MAX_PRICE_EUR": "80eur"})
+
+    def test_store_url_slugs_with_country(self):
+        slugs = ik.parse_store_url_slugs("294:wrocław, de:324:berlin+lichtenberg", {})
+        self.assertEqual(slugs, {"294": "wrocław", "de:324": "berlin+lichtenberg"})
+
+
+class TestCountryConfigAtStartup(unittest.TestCase):
+    BASE_ENV = "SMTP_MODE=exim\nEMAIL_TO=test@example.com\n"
+
+    def _init_and_check(self, env_contents, checks, dynamic_state=None):
+        home_dir = _make_isolated_home(self.BASE_ENV + env_contents)
+        if dynamic_state is not None:
+            with open(os.path.join(home_dir, ".ikea_okazje_dynamic.json"), "w", encoding="utf-8") as f:
+                json.dump(dynamic_state, f)
+        return _run_python_code(
+            "import ikea_okazje as ik\nik.initialize_runtime()\n" + checks + "print('OK')\n",
+            home_dir,
+        )
+
+    def test_defaults_keep_poland(self):
+        result = self._init_and_check(
+            "STORE_IDS=294\n",
+            "assert ik.COUNTRY == 'pl', ik.COUNTRY\n"
+            "assert ik.STORE_IDS == ['294'], ik.STORE_IDS\n"
+            "assert ik.MAX_PRICE_BY_CURRENCY == {}, ik.MAX_PRICE_BY_CURRENCY\n",
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertIn("OK", result.stdout)
+
+    def test_stores_from_several_countries_and_currency_limits(self):
+        result = self._init_and_check(
+            "STORE_IDS=294,de:324\nMAX_PRICE=300\nMAX_PRICE_EUR=80\n",
+            "assert ik.STORE_IDS == ['294', 'de:324'], ik.STORE_IDS\n"
+            "assert ik.MAX_PRICE == 300, ik.MAX_PRICE\n"
+            "assert ik.MAX_PRICE_BY_CURRENCY == {'EUR': 80}, ik.MAX_PRICE_BY_CURRENCY\n",
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertIn("OK", result.stdout)
+
+    def test_other_default_country(self):
+        result = self._init_and_check(
+            "COUNTRY=de\nSTORE_IDS=324,pl:294\n",
+            "assert ik.COUNTRY == 'de', ik.COUNTRY\n"
+            "assert ik.STORE_IDS == ['324', 'pl:294'], ik.STORE_IDS\n"
+            "assert ik.store_display_name('pl:294') == 'Wroclaw (PL)', ik.store_display_name('pl:294')\n",
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertIn("OK", result.stdout)
+
+    def test_dynamic_state_store_ids_are_canonicalized(self):
+        result = self._init_and_check(
+            "",
+            "assert ik.STORE_IDS == ['294', 'de:324'], ik.STORE_IDS\n"
+            "import json\n"
+            "saved = json.load(open(ik.DYNAMIC_STATE_FILE))\n"
+            "assert saved['store_ids'] == ['294', 'de:324'], saved\n",
+            dynamic_state={"search_terms": ["stall"], "store_ids": ["PL:294", "DE:324", "294"]},
+        )
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertIn("OK", result.stdout)
+
+    def test_invalid_country_fails_at_startup(self):
+        for env in ("COUNTRY=xx\n", "STORE_IDS=294,xx:1\n", "COUNTRY_LANGUAGES=ch\n",
+                    "MAX_PRICE_EUR=duzo\n"):
+            with self.subTest(env=env):
+                result = _run_module_with_env(self.BASE_ENV + env)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("ConfigError", result.stderr)
+
+
+class TestFetchForeignStore(_CountryTestCase):
+    @staticmethod
+    def _response(payload=None):
+        return mock.Mock(
+            status_code=200,
+            json=lambda: payload if payload is not None else {"content": [], "last": True},
+            headers={},
+            text="",
+        )
+
+    def test_foreign_store_uses_number_and_country_language(self):
+        session = mock.Mock()
+        session.get.return_value = self._response()
+        with mock.patch.object(ik, "CURRENT_HTTP_SESSION", session):
+            ik.fetch_page_with_retry("de:324", 0)
+        kwargs = session.get.call_args.kwargs
+        self.assertEqual(kwargs["params"]["storeIds"], "324")
+        self.assertEqual(kwargs["params"]["languageCode"], "de")
+        self.assertEqual(kwargs["headers"], {"accept-language": "de-DE,de;q=0.8"})
+
+    def test_polish_store_unchanged(self):
+        session = mock.Mock()
+        session.get.return_value = self._response()
+        with mock.patch.object(ik, "CURRENT_HTTP_SESSION", session):
+            ik.fetch_page_with_retry("294", 0)
+        kwargs = session.get.call_args.kwargs
+        self.assertEqual(kwargs["params"]["languageCode"], "pl")
+        self.assertEqual(kwargs["params"]["storeIds"], "294")
+        self.assertNotIn("headers", kwargs)
+
+
+class TestForeignOffers(_CountryTestCase):
+    def test_offer_gets_country_and_no_link_without_slug(self):
+        offers = ik.flatten_matching_offers([_intl_product("u-de")])
+        self.assertEqual(len(offers), 1)
+        self.assertEqual(offers[0]["country"], "de")
+        self.assertEqual(offers[0]["store_id"], "324")
+        self.assertIsNone(offers[0]["reservation_link"])
+
+    def test_slug_from_settings_builds_country_link(self):
+        with mock.patch.object(ik, "STORE_URL_SLUGS", {"de:324": "berlin+lichtenberg"}):
+            offers = ik.flatten_matching_offers([_intl_product("u-de")])
+        self.assertEqual(
+            offers[0]["reservation_link"],
+            "https://www.ikea.com/de/de/second-hand/buy-from-ikea/#/berlin+lichtenberg/555",
+        )
+
+    def test_polish_link_unchanged(self):
+        offers = ik.flatten_matching_offers([
+            _intl_product("u-pl", store_id="294", currency="PLN", offer_number="864721162")
+        ])
+        self.assertEqual(offers[0]["country"], "pl")
+        self.assertEqual(
+            offers[0]["reservation_link"],
+            "https://www.ikea.com/pl/pl/second-hand/buy-from-ikea/#/wroc%C5%82aw/864721162",
+        )
+
+    def test_max_price_per_currency(self):
+        products = [
+            _intl_product("eur-100", currency="EUR", price=100),
+            _intl_product("eur-70", currency="EUR", price=70),
+            _intl_product("pln-250", store_id="294", currency="PLN", price=250),
+            _intl_product("pln-350", store_id="294", currency="PLN", price=350),
+            _intl_product("czk-5000", store_id="408", currency="CZK", price=5000),
+        ]
+        with mock.patch.object(ik, "MAX_PRICE", 300), \
+             mock.patch.object(ik, "MAX_PRICE_BY_CURRENCY", {"EUR": 80, "CZK": 6000}):
+            uuids = [o["offer_uuid"] for o in ik.flatten_matching_offers(products)]
+        self.assertEqual(uuids, ["eur-70", "pln-250", "czk-5000"])
+
+    def test_store_name_in_notifications(self):
+        self.set_catalog("de", {"324": "IKEA Berlin-Lichtenberg"})
+        offers = ik.flatten_matching_offers([_intl_product("u-de")])
+        group = ik.group_offers_for_notification(offers)[0]
+        self.assertIn("Berlin-Lichtenberg (DE)", ik._format_meta_line_telegram(group["shared"]))
+        self.assertIn("324 - Berlin-Lichtenberg (DE)", ik.format_offer_group_email(group))
+
+    def test_store_display_name(self):
+        self.assertEqual(ik.store_display_name("294"), "Wroclaw")
+        self.assertEqual(ik.store_display_name("de:324"), "Sklep 324 (DE)")
+        self.set_catalog("de", {"324": "IKEA Berlin-Lichtenberg"})
+        self.assertEqual(ik.store_display_name("de:324"), "Berlin-Lichtenberg (DE)")
+        self.assertEqual(ik.store_display_name("324", "de"), "Berlin-Lichtenberg (DE)")
+
+    def test_email_lists_page_of_every_country(self):
+        offers = ik.flatten_matching_offers([
+            _intl_product("u-de"),
+            _intl_product("u-pl", store_id="294", currency="PLN"),
+        ])
+        with mock.patch.object(ik, "deliver_email_message") as deliver:
+            ik.send_email(offers)
+        body = deliver.call_args.args[1]
+        self.assertIn("https://www.ikea.com/de/de/second-hand/buy-from-ikea/", body)
+        self.assertIn("https://www.ikea.com/pl/pl/second-hand/buy-from-ikea/", body)
+
+    def test_last_matches_keep_country(self):
+        path = os.path.join(self._tmp, "last.json")
+        offers = ik.flatten_matching_offers([_intl_product("u-de")])
+        with mock.patch.object(ik, "LAST_MATCHES_FILE", path):
+            ik.save_last_matches(offers, [], time.time())
+            loaded = ik.load_last_matches()
+            self.set_catalog("de", {"324": "IKEA Berlin-Lichtenberg"})
+            message = ik.format_last_matches_message()
+        self.assertEqual(loaded["offers"][0]["country"], "de")
+        self.assertIn("Berlin-Lichtenberg (DE)", message)
+
+
+class TestStoreCatalog(_CountryTestCase):
+    RAW = [
+        {"id": "324", "name": "IKEA Berlin-Lichtenberg", "address": {"city": "Berlin"}},
+        {"id": 148, "displayName": "Dresden"},
+        {"id": "999", "name": "Ukryty", "hideStore": True},
+        {"name": "Bez numeru"},
+        "smieci",
+    ]
+
+    def test_parse_store_catalog(self):
+        self.assertEqual(
+            ik.parse_store_catalog(self.RAW),
+            {"324": "IKEA Berlin-Lichtenberg", "148": "Dresden"},
+        )
+        with self.assertRaises(ValueError):
+            ik.parse_store_catalog({"stores": []})
+
+    def _session(self, status_code=200, payload=None):
+        session = mock.MagicMock()
+        session.__enter__.return_value = session
+        session.get.return_value = mock.Mock(
+            status_code=status_code, json=lambda: payload if payload is not None else self.RAW
+        )
+        return session
+
+    def test_fetch_uses_country_site_and_saves_cache(self):
+        session = self._session()
+        with mock.patch.object(ik, "new_http_session", return_value=session):
+            stores, error = ik.get_store_catalog("de", now=1000.0)
+        self.assertIsNone(error)
+        self.assertEqual(stores["324"], "IKEA Berlin-Lichtenberg")
+        url = session.get.call_args.args[0]
+        self.assertEqual(
+            url, "https://www.ikea.com/de/de/meta-data/informera/stores-suggested-detailed.json"
+        )
+        with open(ik.STORE_CATALOG_FILE, encoding="utf-8") as f:
+            saved = json.load(f)
+        self.assertEqual(saved["de"]["fetched_at"], 1000.0)
+        # Ponowne wczytanie z dysku daje te same dane.
+        with mock.patch.object(ik, "STORE_CATALOG_CACHE", None):
+            self.assertEqual(ik.cached_store_catalog("de"), stores)
+
+    def test_fresh_cache_needs_no_request(self):
+        self.set_catalog("de", {"324": "IKEA Berlin-Lichtenberg"})
+        with mock.patch.object(ik, "new_http_session") as new_session:
+            stores, error = ik.get_store_catalog("de")
+        new_session.assert_not_called()
+        self.assertEqual(stores, {"324": "IKEA Berlin-Lichtenberg"})
+        self.assertIsNone(error)
+
+    def test_failed_refresh_returns_stale_list(self):
+        self.set_catalog("de", {"324": "Stara nazwa"}, fetched_at=1.0)
+        with mock.patch.object(ik, "new_http_session", return_value=self._session(status_code=403)):
+            stores, error = ik.get_store_catalog("de")
+        self.assertEqual(stores, {"324": "Stara nazwa"})
+        self.assertIn("HTTP 403", error)
+
+    def test_no_request_during_backoff(self):
+        with mock.patch.object(ik, "blocking_backoff_active", return_value=120.0), \
+             mock.patch.object(ik, "new_http_session") as new_session:
+            stores, error = ik.get_store_catalog("de")
+        new_session.assert_not_called()
+        self.assertIsNone(stores)
+        self.assertIn("backoff", error)
+
+    def test_empty_list_is_an_error(self):
+        with mock.patch.object(ik, "new_http_session", return_value=self._session(payload=[])):
+            stores, error = ik.get_store_catalog("de")
+        self.assertIsNone(stores)
+        self.assertIn("pusta", error)
+
+
+class _StoreCommandsCase(_CountryTestCase):
+    """Komendy sklepow bez zapisu stanu na dysk."""
+
+    def setUp(self):
+        super().setUp()
+        ik.STORE_IDS = ["294"]
+        self._orig_state_ids = ik.DYNAMIC_STATE.get("store_ids")
+        ik.DYNAMIC_STATE["store_ids"] = ik.STORE_IDS
+        patcher = mock.patch.object(ik, "save_dynamic_state")
+        self.save = patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def tearDown(self):
+        ik.DYNAMIC_STATE["store_ids"] = self._orig_state_ids
+
+
+class TestForeignStoreCommands(_StoreCommandsCase):
+    def test_add_foreign_store_checked_against_catalog(self):
+        self.set_catalog("de", {"324": "IKEA Berlin-Lichtenberg"})
+        reply = ik.handle_command("/dodajsklep", "DE:324")
+        self.assertEqual(ik.STORE_IDS, ["294", "de:324"])
+        self.assertIn("Berlin-Lichtenberg (DE)", reply)
+        self.save.assert_called_once()
+        reply = ik.handle_command("/dodajsklep", "de 324")
+        self.assertIn("juz jest aktywny", reply)
+        self.assertEqual(ik.STORE_IDS, ["294", "de:324"])
+
+    def test_unknown_foreign_store_rejected(self):
+        self.set_catalog("de", {"324": "IKEA Berlin-Lichtenberg"})
+        reply = ik.handle_command("/dodajsklep", "de:1")
+        self.assertEqual(ik.STORE_IDS, ["294"])
+        self.assertIn("Nieznany ID", reply)
+        self.assertIn("/sklepy de", reply)
+
+    def test_foreign_store_added_with_warning_when_list_unavailable(self):
+        with mock.patch.object(ik, "get_store_catalog", return_value=(None, "HTTP 403")):
+            reply = ik.handle_command("/dodajsklep", "de:324")
+        self.assertEqual(ik.STORE_IDS, ["294", "de:324"])
+        self.assertIn("Uwaga", reply)
+        self.assertIn("/usunsklep de:324", reply)
+
+    def test_unknown_country_and_bad_id(self):
+        reply = ik.handle_command("/dodajsklep", "xx:1")
+        self.assertIn("Nieznany kraj", reply)
+        reply = ik.handle_command("/dodajsklep", "<b>")
+        self.assertIn("Nieprawidlowy ID", reply)
+        self.assertNotIn("<b>", reply)
+        self.assertEqual(ik.STORE_IDS, ["294"])
+
+    def test_polish_store_with_prefix_is_stored_as_number(self):
+        with mock.patch.object(ik, "get_store_catalog") as get_catalog:
+            ik.handle_command("/dodajsklep", "pl:1224")
+        get_catalog.assert_not_called()  # wbudowana lista - bez zapytania do IKEA
+        self.assertEqual(ik.STORE_IDS, ["294", "1224"])
+
+    def test_remove_foreign_store_in_any_notation(self):
+        ik.STORE_IDS.append("de:324")
+        reply = ik.handle_command("/usunsklep", "DE 324")
+        self.assertEqual(ik.STORE_IDS, ["294"])
+        self.assertIn("Usunieto", reply)
+
+    def test_stores_of_a_country_with_filter(self):
+        self.set_catalog("de", {"324": "IKEA Berlin-Lichtenberg", "421": "IKEA Berlin-Tempelhof",
+                                "148": "IKEA Dresden"})
+        reply = ik.handle_command("/sklepy", "de berlin")
+        self.assertIn("Berlin-Lichtenberg (de:324)", reply)
+        self.assertIn("Berlin-Tempelhof (de:421)", reply)
+        self.assertNotIn("Dresden", reply)
+        reply = ik.handle_command("/sklepy", "DE")
+        self.assertIn("Dresden (de:148)", reply)
+
+    def test_stores_phrase_without_country_searches_default_country(self):
+        reply = ik.handle_command("/sklepy", "warszawa")
+        self.assertIn("Warszawa Janki (188)", reply)
+        self.assertNotIn("Wroclaw", reply)
+
+    def test_stores_of_country_when_list_unavailable(self):
+        with mock.patch.object(ik, "get_store_catalog", return_value=(None, "HTTP 403")):
+            reply = ik.handle_command("/sklepy", "de")
+        self.assertIn("Nie udalo sie pobrac listy sklepow IKEA (DE)", reply)
+        self.assertIn("/dodajsklep de:&lt;numer&gt;", reply)
+
+    def test_long_store_list_fits_in_one_message(self):
+        self.set_catalog("us", {str(i): f"IKEA Bardzo Dluga Nazwa Sklepu {i:03d}" * 2 for i in range(300)})
+        reply = ik.handle_command("/sklepy", "us")
+        self.assertLessEqual(len(reply), ik.TELEGRAM_SAFE_LIMIT)
+        self.assertIn("... i jeszcze", reply)
+
+    def test_default_stores_message_mentions_other_countries(self):
+        reply = ik.handle_command("/sklepy", "")
+        self.assertIn("Warszawa Janki (188)", reply)
+        self.assertIn("Pelna lista z ikea.com (takze nowe sklepy): /sklepy pl", reply)
+        self.assertIn("/sklepy de", reply)
+        self.assertIn("/dodajsklep de:324", reply)
+
+    def test_help_mentions_countries(self):
+        self.assertIn("de:324", ik.format_help_message())
+
+    def test_status_shows_currency_limits(self):
+        with mock.patch.object(ik, "MAX_PRICE", 300), \
+             mock.patch.object(ik, "MAX_PRICE_BY_CURRENCY", {"EUR": 80}):
+            message = ik.format_status_message()
+        self.assertIn("Maks. cena (pozostale waluty): 300", message)
+        self.assertIn("Maks. cena EUR: 80", message)
+
+
+
+class TestStoreSlugsFromApi(_CountryTestCase):
+    """Slug sklepu do linkow rezerwacji poznany z endpointu offers/public."""
+
+    def setUp(self):
+        super().setUp()
+        for patcher in (
+            mock.patch.object(ik, "STORE_SLUG_CACHE", {}),
+            mock.patch.object(ik, "STORE_SLUGS_FILE", os.path.join(self._tmp, "slugs.json")),
+            mock.patch.object(ik, "STORE_IDS", ["294", "1322", "de:066"]),
+            mock.patch.object(ik.time, "sleep"),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    @staticmethod
+    def _public_response(url, status_code=200):
+        return mock.Mock(
+            status_code=status_code,
+            json=lambda: {"content": [{"id": 1, "unitId": "066", "url": url}]},
+        )
+
+    def test_extract_store_slug(self):
+        data = {"content": [
+            {"url": "https://evil.example/second-hand/buy-from-ikea/#/zle/1"},
+            {"url": "https://www.ikea.com/pl/pl/second-hand/buy-from-ikea/#/wroc%C5%82aw/888539526"},
+        ]}
+        self.assertEqual(ik.extract_store_slug(data), "wrocław")
+        self.assertEqual(
+            ik.extract_store_slug({"content": [
+                {"url": "https://www.ikea.com/de/de/second-hand/buy-from-ikea/#/augsburg/874836207"}
+            ]}),
+            "augsburg",
+        )
+        self.assertIsNone(ik.extract_store_slug({"content": [{"title": "bez linku"}]}))
+        self.assertIsNone(ik.extract_store_slug([]))
+
+    def test_fetch_store_slug_uses_public_endpoint_of_store_country(self):
+        session = mock.Mock()
+        session.get.return_value = self._public_response(
+            "https://www.ikea.com/de/de/second-hand/buy-from-ikea/#/augsburg/874836207"
+        )
+        with mock.patch.object(ik, "CURRENT_HTTP_SESSION", session):
+            self.assertEqual(ik.fetch_store_slug("de:066"), "augsburg")
+        args, kwargs = session.get.call_args
+        self.assertEqual(
+            args, ("https://web-api.ikea.com/circular/circular-asis/offers/public/de/de",)
+        )
+        self.assertEqual(kwargs["params"]["stores"], "066")
+        self.assertEqual(kwargs["headers"], {"accept-language": "de-DE,de;q=0.8"})
+
+    def test_learned_slug_builds_reservation_link(self):
+        with mock.patch.object(ik, "fetch_store_slug", side_effect=["augsburg", "białystok"]) as fetch:
+            ik.learn_store_slugs(["294", "de:066", "1322"], now=1000.0)
+        # 294 ma slug w KNOWN_STORES - bez zapytania.
+        self.assertEqual([c.args[0] for c in fetch.call_args_list], ["de:066", "1322"])
+        with open(ik.STORE_SLUGS_FILE, encoding="utf-8") as f:
+            saved = json.load(f)
+        self.assertEqual(saved["de:066"], {"slug": "augsburg", "checked_at": 1000.0})
+        offers = ik.flatten_matching_offers([
+            _intl_product("u-de", store_id="066", offer_number="874836207"),
+            _intl_product("u-pl", store_id="1322", currency="PLN", offer_number="12"),
+        ])
+        self.assertEqual(
+            offers[0]["reservation_link"],
+            "https://www.ikea.com/de/de/second-hand/buy-from-ikea/#/augsburg/874836207",
+        )
+        self.assertEqual(
+            offers[1]["reservation_link"],
+            "https://www.ikea.com/pl/pl/second-hand/buy-from-ikea/#/bia%C5%82ystok/12",
+        )
+        # Zapisany slug wystarcza - kolejny cykl nie pyta IKEA.
+        with mock.patch.object(ik, "STORE_SLUG_CACHE", None), \
+             mock.patch.object(ik, "fetch_store_slug") as fetch_again:
+            ik.learn_store_slugs(["de:066", "1322"], now=5000.0)
+        fetch_again.assert_not_called()
+
+    def test_api_store_number_without_leading_zero(self):
+        ik.STORE_SLUG_CACHE["de:066"] = {"slug": "augsburg", "checked_at": 1.0}
+        offers = ik.flatten_matching_offers([_intl_product("u-de", store_id="66")])
+        self.assertEqual(offers[0]["country"], "de")
+        self.assertIn("#/augsburg/555", offers[0]["reservation_link"])
+
+    def test_store_without_link_is_retried_after_a_day(self):
+        ik.STORE_SLUG_CACHE["de:066"] = {"slug": None, "checked_at": 1000.0}
+        self.assertFalse(ik.store_needs_slug_lookup("de:066", now=1000.0 + 3600))
+        self.assertTrue(
+            ik.store_needs_slug_lookup("de:066", now=1000.0 + ik.STORE_SLUG_RETRY_SECONDS)
+        )
+        with mock.patch.object(ik, "STORE_URL_SLUGS", {"de:066": "recznie"}):
+            self.assertFalse(ik.store_needs_slug_lookup("de:066", now=10**10))
+
+    def test_lookup_error_is_logged_and_stops_lookups(self):
+        with mock.patch.object(ik, "fetch_store_slug", side_effect=RuntimeError("HTTP 403")) as fetch, \
+             mock.patch.object(ik, "log") as log:
+            ik.learn_store_slugs(["de:066", "1322"], now=1000.0)
+        self.assertEqual(fetch.call_count, 1)
+        self.assertIn("HTTP 403", log.call_args.args[0])
+        self.assertNotIn("de:066", ik.STORE_SLUG_CACHE)  # bez zapisu - ponowi w kolejnym cyklu
+
+    def test_fetch_all_offers_learns_slugs_only_for_stores_with_offers(self):
+        def fake_fetch(store_id):
+            return [_intl_product("u", store_id="066")] if store_id == "de:066" else []
+
+        session = mock.MagicMock()
+        session.__enter__.return_value = session
+        with mock.patch.object(ik, "new_http_session", return_value=session), \
+             mock.patch.object(ik, "fetch_store_offers", side_effect=fake_fetch), \
+             mock.patch.object(ik, "learn_store_slugs") as learn:
+            ik.fetch_all_offers()
+        learn.assert_called_once_with(["de:066"])
+
+    def test_fetch_all_offers_skips_slugs_when_ikea_blocks(self):
+        def fake_fetch(store_id):
+            if store_id == "294":
+                raise ik.BlockedByServerError(403, "HTTP 403")
+            return [_intl_product("u", store_id="066")]
+
+        session = mock.MagicMock()
+        session.__enter__.return_value = session
+        with mock.patch.object(ik, "new_http_session", return_value=session), \
+             mock.patch.object(ik, "fetch_store_offers", side_effect=fake_fetch), \
+             mock.patch.object(ik, "learn_store_slugs") as learn:
+            ik.fetch_all_offers()
+        learn.assert_not_called()
+
+
+class TestNewStoresOnBuiltinList(_StoreCommandsCase):
+    """Sklepy spoza wbudowanej listy w kraju, ktory ja ma (np. Bialystok)."""
+
+    def test_new_polish_store_from_ikea_list(self):
+        self.set_catalog("pl", {"1322": "IKEA Bialystok - Zielone Wzgórze", "294": "IKEA Wroclaw"})
+        reply = ik.handle_command("/dodajsklep", "1322")
+        self.assertEqual(ik.STORE_IDS, ["294", "1322"])
+        self.assertIn("Bialystok - Zielone Wzgórze", reply)
+
+    def test_new_polish_store_rejected_when_list_unavailable(self):
+        with mock.patch.object(ik, "get_store_catalog", return_value=(None, "HTTP 403")):
+            reply = ik.handle_command("/dodajsklep", "1322")
+        self.assertEqual(ik.STORE_IDS, ["294"])
+        self.assertIn("Nieznany ID", reply)
+
+    def test_store_number_with_leading_zero(self):
+        self.set_catalog("de", {"066": "IKEA Augsburg"})
+        reply = ik.handle_command("/dodajsklep", "de:66")
+        self.assertEqual(ik.STORE_IDS, ["294", "de:066"])
+        self.assertIn("Augsburg (DE)", reply)
+
+    def test_polish_list_merges_builtin_and_ikea_stores(self):
+        self.set_catalog("pl", {"1322": "IKEA Bialystok - Zielone Wzgórze"})
+        reply = ik.handle_command("/sklepy", "pl")
+        self.assertIn("Bialystok - Zielone Wzgórze (1322)", reply)
+        self.assertIn("Wroclaw (294)", reply)
+
+    def test_same_store_number(self):
+        self.assertTrue(ik.same_store_number("066", "66"))
+        self.assertTrue(ik.same_store_number(66, "066"))
+        self.assertFalse(ik.same_store_number("066", "660"))
 
 
 if __name__ == "__main__":
