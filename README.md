@@ -112,9 +112,10 @@ STORE_IDS=294,de:324
 Numer sklepu znajdziesz w Telegramie: `/sklepy de` pokaże sklepy
 w Niemczech z numerami (`/sklepy de berlin` tylko te z Berlina),
 a `/dodajsklep de:324` doda wybrany.
-Obsługiwane są m.in. Niemcy (`de`), Czechy (`cz`), Słowacja (`sk`),
-Litwa (`lt`), Austria (`at`), Szwecja (`se`) i inne kraje, w których
-IKEA ma stronę `ikea.com/<kraj>/`.
+Działa m.in. w Niemczech (`de`), Czechach (`cz`), na Słowacji (`sk`),
+w Austrii (`at`), Szwecji (`se`) i w ponad 20 innych krajach, w których
+IKEA sprzedaje "Okazje na okrągło" online
+([lista krajów](docs/zaawansowane.md#kraje-z-ofertami-online)).
 
 Linki do rezerwacji działają także za granicą, bez dodatkowych ustawień.
 
