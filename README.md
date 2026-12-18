@@ -96,6 +96,11 @@ i [Windows](docs/zaawansowane.md#windows-harmonogram-zadań-albo-wsl).
 /pomoc                - lista komend
 ```
 
+Bot odpowiada po polsku, gdy w pliku ustawień jest `UI_LANGUAGE=pl`
+(tak jest w `.env.example`). Bez tego wpisu odpowiada po angielsku.
+Każda komenda ma też angielską nazwę, np. `/add`, `/stores`, `/check`
+([pełna lista](docs/zaawansowane.md#komendy-telegrama)).
+
 Po pierwszym uruchomieniu listy słów i sklepów zmieniasz komendami.
 `STORE_IDS` i `SEARCH_TERMS` w pliku ustawień działają tylko przy
 pierwszym starcie.

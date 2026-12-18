@@ -6,20 +6,29 @@ Checks the IKEA "Okazje na okraglo" section (second-hand / buy-from-ikea) in
 selected IKEA stores and sends a notification (e-mail and/or Telegram)
 when a wanted product shows up.
 
-Telegram commands (only from the TELEGRAM_CHAT_ID chat):
-    /dodaj <slowo>     - add a keyword
-    /usun <slowo>      - remove a keyword
-    /numer <nr>        - add an article number
-    /usunnumer <nr>    - remove an article number
-    /sklepy [kraj]     - show active and available stores (e.g. /sklepy de)
-    /dodajsklep <ID>   - add a store to monitoring (other country: de:324)
-    /usunsklep <ID>    - remove a store from monitoring
-    /status            - show monitored keywords/numbers/stores and check
-                         state (last check, backoff, alert)
-    /oferty            - matches from the last check
-    /sprawdz           - check offers now (not during backoff and not
-                         more often than every MIN_CHECK_INTERVAL_SECONDS)
-    /pomoc             - list of commands
+Telegram commands (only from the TELEGRAM_CHAT_ID chat); the Polish
+aliases in parentheses work regardless of UI_LANGUAGE:
+    /add <keyword> (/dodaj)          - add a keyword
+    /remove <keyword> (/usun)        - remove a keyword
+    /number <no> (/numer)            - add an article number
+    /removenumber <no> (/usunnumer)  - remove an article number
+    /stores [country] (/sklepy)      - show active and available stores
+                                       (e.g. /stores de)
+    /addstore <ID> (/dodajsklep)     - add a store to monitoring
+                                       (other country: de:324)
+    /removestore <ID> (/usunsklep)   - remove a store from monitoring
+    /status                          - show monitored keywords/numbers/stores
+                                       and check state (last check, backoff,
+                                       alert)
+    /offers (/oferty)                - matches from the last check
+    /check (/sprawdz)                - check offers now (not during backoff and
+                                       not more often than every
+                                       MIN_CHECK_INTERVAL_SECONDS)
+    /help (/pomoc)                   - list of commands
+
+UI language (UI_LANGUAGE in .env): "en" (default) or "pl". It selects the
+language of bot replies, notifications and configuration error messages;
+logs are always in English.
 
 Run modes (RUN_MODE):
     "cron"   (default) - a single pass, then exit; during backoff after
@@ -29,7 +38,7 @@ Run modes (RUN_MODE):
                TELEGRAM_POLL_INTERVAL_SECONDS), offers every
                CHECK_INTERVAL_SECONDS; graceful shutdown on SIGTERM/SIGINT.
     In both modes CHECK_HOURS (e.g. 8-22, local time) limits regular
-    offer checks to those hours; /sprawdz also works outside the window.
+    offer checks to those hours; /check also works outside the window.
 
 User configuration lives in ~/.config/ikea-okazje.env (see
 .env.example), not in the code - updating the script will not overwrite it.
@@ -193,9 +202,9 @@ RAW_DUMP_FILE = os.path.expanduser("~/.ikea_okazje_last_raw.json")
 CONFIG_FILE = os.path.expanduser("~/.config/ikea-okazje.env")
 DYNAMIC_STATE_FILE = os.path.expanduser("~/.ikea_okazje_dynamic.json")
 TELEGRAM_OFFSET_FILE = os.path.expanduser("~/.ikea_okazje_telegram_offset.json")
-# Matches from the last check (for /oferty and /status).
+# Matches from the last check (for /offers and /status).
 LAST_MATCHES_FILE = os.path.expanduser("~/.ikea_okazje_last_matches.json")
-# Store lists fetched from ikea.com (for /sklepy <kraj> and /dodajsklep).
+# Store lists fetched from ikea.com (for /stores <country> and /addstore).
 STORE_CATALOG_FILE = os.path.expanduser("~/.ikea_okazje_stores.json")
 # Store slugs for reservation links, learned from the API (see OFFERS_PUBLIC_URL).
 STORE_SLUGS_FILE = os.path.expanduser("~/.ikea_okazje_store_slugs.json")
@@ -238,7 +247,7 @@ IKEA_MARKET_LANGUAGES = {
 # Countries in which IKEA had "Okazje na okraglo" offers online at the
 # check on CIRCULAR_ONLINE_CHECKED_AT (store list, offers/public
 # and grouped/search). Ee, lt and lv have a store list, but had zero offers then.
-# /dodajsklep adds a country outside this set with a warning.
+# /addstore adds a country outside this set with a warning.
 CIRCULAR_ONLINE_CHECKED_AT = "2026-12-18"
 CIRCULAR_ONLINE_COUNTRIES = frozenset({
     "at", "au", "be", "ca", "ch", "cz", "de", "dk", "es", "fi", "fr", "gb",
@@ -295,6 +304,69 @@ STORE_SLUG_FROM_URL_PATTERN = re.compile(
 # ------------------------------------------------------------------------
 
 
+# ---------------- UI LANGUAGE (bot replies, notifications, config errors) ----------------
+# Texts shown to the user live in MESSAGES (end of the module), one dict per
+# language with the same keys. UI_LANGUAGE from .env picks the language;
+# logs, comments and technical exception messages are always in English.
+# A new language = a new dict in MESSAGES + an entry in PLURAL_RULES.
+DEFAULT_UI_LANGUAGE = "en"
+UI_LANGUAGE = DEFAULT_UI_LANGUAGE
+
+
+def _plural_en(n: int) -> str:
+    return "one" if n == 1 else "other"
+
+
+def _plural_pl(n: int) -> str:
+    if n == 1:
+        return "one"
+    if n % 10 in (2, 3, 4) and n % 100 not in (12, 13, 14):
+        return "few"
+    return "many"
+
+
+# Plural category of a number per language (suffix of the key in tr_n()).
+PLURAL_RULES = {"en": _plural_en, "pl": _plural_pl}
+
+
+def ui_languages() -> list:
+    """Supported UI languages (those with texts in MESSAGES)."""
+    return sorted(MESSAGES)
+
+
+def tr(key: str, /, **params) -> str:
+    """Text `key` in UI_LANGUAGE (missing key -> English), formatted with
+    str.format(**params). Literal braces in templates are doubled ({{ }})."""
+    template = MESSAGES.get(UI_LANGUAGE, {}).get(key)
+    if template is None:
+        template = MESSAGES[DEFAULT_UI_LANGUAGE][key]
+    return template.format(**params)
+
+
+def tr_n(key: str, n: int, /, **params) -> str:
+    """Text with a plural form: key '<key>.<category>' for the number n
+    (categories from PLURAL_RULES, e.g. en: one/other, pl: one/few/many).
+    n is also available in the template as {n}."""
+    rule = PLURAL_RULES.get(UI_LANGUAGE, _plural_en)
+    full_key = f"{key}.{rule(abs(int(n)))}"
+    if full_key not in MESSAGES.get(UI_LANGUAGE, {}):
+        full_key = f"{key}.{_plural_en(abs(int(n)))}"
+    return tr(full_key, n=n, **params)
+
+
+def parse_ui_language(raw) -> str:
+    """UI_LANGUAGE: empty -> DEFAULT_UI_LANGUAGE; unknown code -> ConfigError."""
+    value = ("" if raw is None else raw).strip()
+    language = value.lower() or DEFAULT_UI_LANGUAGE
+    if language not in MESSAGES:
+        raise ConfigError(tr(
+            "config.ui_language_invalid", value=value, path=CONFIG_FILE,
+            allowed=", ".join(ui_languages()),
+        ))
+    return language
+# ------------------------------------------------------------------------
+
+
 def log(message: str, to_stderr: bool = False) -> None:
     # flush: under systemd stdout is a block-buffered pipe; without this
     # entries reach journalctl with a long delay.
@@ -327,9 +399,9 @@ def load_env_file(path: str) -> dict:
     # only where chmod 600 is possible. Under WSL it is plain Linux.
     permissions = os.stat(path).st_mode & 0o777
     if os.name != "nt" and permissions & 0o077:
-        raise ConfigError(
-            f"Zbyt szerokie uprawnienia pliku {path}: {oct(permissions)}. Ustaw chmod 600."
-        )
+        raise ConfigError(tr(
+            "config.env_permissions_too_broad", path=path, permissions=oct(permissions)
+        ))
 
     # utf-8-sig: Windows Notepad may save UTF-8 with a BOM; without this the BOM
     # would stick to the first key and that entry would be silently skipped.
@@ -355,16 +427,14 @@ def _parse_env_value(raw_value: str, path: str, line_number: int, key: str) -> s
         quote = value[0]
         end = value.find(quote, 1)
         if end == -1:
-            raise ConfigError(
-                f"Niezamkniety cudzyslow w {path}, linia {line_number} (klucz {key})."
-            )
+            raise ConfigError(tr(
+                "config.env_unclosed_quote", path=path, line=line_number, setting=key
+            ))
         rest = value[end + 1:].strip()
         if rest and not rest.startswith("#"):
-            raise ConfigError(
-                f"Nieoczekiwane znaki po cudzyslowie zamykajacym w {path}, "
-                f"linia {line_number} (klucz {key}). Dozwolony jest tylko "
-                "komentarz zaczynajacy sie od '#'."
-            )
+            raise ConfigError(tr(
+                "config.env_unexpected_after_quote", path=path, line=line_number, setting=key
+            ))
         return value[1:end]
     comment = re.search(r"\s#", raw_value)
     if comment:
@@ -408,9 +478,9 @@ def _parse_config_number(raw, key: str, allow_percent: bool = False):
     except ValueError:
         value = None
     if value is None or not math.isfinite(value):
-        raise ConfigError(
-            f"Nieprawidlowe {key} w {CONFIG_FILE}: '{text}' nie jest liczba."
-        )
+        raise ConfigError(tr(
+            "config.number_invalid", setting=key, path=CONFIG_FILE, value=text
+        ))
     return value
 
 
@@ -419,10 +489,9 @@ def parse_optional_non_negative_number(raw, key: str, allow_percent: bool = Fals
     (disabled), negative or not a number -> ConfigError."""
     value = _parse_config_number(raw, key, allow_percent=allow_percent)
     if value is not None and value < 0:
-        raise ConfigError(
-            f"Nieprawidlowe {key} w {CONFIG_FILE}: '{raw.strip()}' - wartosc "
-            "nie moze byc ujemna."
-        )
+        raise ConfigError(tr(
+            "config.number_negative", setting=key, path=CONFIG_FILE, value=raw.strip()
+        ))
     return value
 
 
@@ -441,10 +510,9 @@ def parse_positive_number(raw, key: str, default, zero_means_default: bool = Fal
         )
         return default
     if value <= 0:
-        raise ConfigError(
-            f"Nieprawidlowe {key} w {CONFIG_FILE}: '{raw.strip()}' - wartosc "
-            "musi byc wieksza od zera."
-        )
+        raise ConfigError(tr(
+            "config.number_not_positive", setting=key, path=CONFIG_FILE, value=raw.strip()
+        ))
     return value
 
 
@@ -476,13 +544,14 @@ def parse_non_negative_int(raw, key: str, default: int, max_value: "int | None" 
     except ValueError:
         value = -1
     if value < 0 or (max_value is not None and value > max_value):
-        expected = (
-            "liczba calkowita >= 0" if max_value is None
-            else f"liczba calkowita od 0 do {max_value}"
-        )
-        raise ConfigError(
-            f"Nieprawidlowe {key} w {CONFIG_FILE}: '{text}' - oczekiwana {expected}."
-        )
+        if max_value is None:
+            message = tr("config.int_invalid", setting=key, path=CONFIG_FILE, value=text)
+        else:
+            message = tr(
+                "config.int_out_of_range", setting=key, path=CONFIG_FILE, value=text,
+                max_value=max_value,
+            )
+        raise ConfigError(message)
     return value
 
 
@@ -492,10 +561,7 @@ def parse_run_mode(raw) -> str:
     value = ("" if raw is None else raw).strip()
     mode = value.lower() or "cron"
     if mode not in ("cron", "daemon"):
-        raise ConfigError(
-            f"Nieprawidlowe RUN_MODE w {CONFIG_FILE}: '{value}'. "
-            "Dozwolone wartosci: cron, daemon."
-        )
+        raise ConfigError(tr("config.run_mode_invalid", path=CONFIG_FILE, value=value))
     return mode
 
 
@@ -515,11 +581,7 @@ def parse_check_hours(raw) -> "tuple | None":
         or window[0] == window[1]
         or window == (24, 0)  # from midnight back to midnight - empty window
     ):
-        raise ConfigError(
-            f"Nieprawidlowe CHECK_HOURS w {CONFIG_FILE}: '{text}' - oczekiwany "
-            "format H-H z pelnymi godzinami od 0 do 24 i roznym poczatkiem i "
-            "koncem, np. 8-22 albo 22-6."
-        )
+        raise ConfigError(tr("config.check_hours_invalid", path=CONFIG_FILE, value=text))
     return window
 
 
@@ -570,11 +632,10 @@ def parse_country(raw) -> str:
     value = ("" if raw is None else raw).strip()
     country = value.lower() or DEFAULT_COUNTRY
     if not COUNTRY_CODE_PATTERN.fullmatch(country) or market_language(country) is None:
-        raise ConfigError(
-            f"Nieprawidlowe COUNTRY w {CONFIG_FILE}: '{value}'. Oczekiwany "
-            f"dwuliterowy kod kraju IKEA: {supported_countries_text()} (inny "
-            "kraj dodasz przez COUNTRY_LANGUAGES, np. COUNTRY_LANGUAGES=xx:en)."
-        )
+        raise ConfigError(tr(
+            "config.country_invalid", path=CONFIG_FILE, value=value,
+            countries=supported_countries_text(),
+        ))
     return country
 
 
@@ -593,10 +654,9 @@ def parse_country_languages(raw) -> dict:
             COUNTRY_CODE_PATTERN.fullmatch(country)
             and LANGUAGE_CODE_PATTERN.fullmatch(language)
         ):
-            raise ConfigError(
-                f"Nieprawidlowe COUNTRY_LANGUAGES w {CONFIG_FILE}: '{entry}'. "
-                "Oczekiwany format kraj:jezyk po przecinku, np. ch:fr,be:fr."
-            )
+            raise ConfigError(tr(
+                "config.country_languages_invalid", path=CONFIG_FILE, value=entry
+            ))
         result[country.lower()] = language.lower()
     return result
 
@@ -630,10 +690,10 @@ def parse_store_ids_setting(raw) -> list:
         else:
             country, store_id = ref
             if market_language(country) is None:
-                raise ConfigError(
-                    f"Nieprawidlowe STORE_IDS w {CONFIG_FILE}: '{entry}' - nieznany "
-                    f"kraj '{country}'. Znane kraje: {supported_countries_text()}."
-                )
+                raise ConfigError(tr(
+                    "config.store_ids_unknown_country", path=CONFIG_FILE, value=entry,
+                    country=country, countries=supported_countries_text(),
+                ))
             key = store_key(country, store_id)
         if key not in result:
             result.append(key)
@@ -664,10 +724,7 @@ def parse_smtp_mode(raw) -> str:
     value = ("" if raw is None else raw).strip()
     mode = value.lower()
     if mode not in ("gmail", "local587", "exim", "disabled"):
-        raise ConfigError(
-            f"Nieprawidlowe SMTP_MODE: '{value}'. "
-            "Dozwolone wartosci: gmail, local587, exim, disabled."
-        )
+        raise ConfigError(tr("config.smtp_mode_invalid", value=value))
     return mode
 
 
@@ -680,12 +737,7 @@ def validate_telegram_bot_token(token) -> None:
     """Empty token -> Telegram disabled; other than <number>:<chars> ->
     ConfigError. The message never contains the token."""
     if token and not TELEGRAM_BOT_TOKEN_PATTERN.fullmatch(token):
-        raise ConfigError(
-            f"Nieprawidlowy format TELEGRAM_BOT_TOKEN (w {CONFIG_FILE} albo w "
-            "zmiennej srodowiskowej): oczekiwany <liczba>:<litery, cyfry, _ i ->, "
-            "np. 123456789:AAH-abc_def. Sprawdz spacje, cudzyslowy i komentarz "
-            "w tej linii."
-        )
+        raise ConfigError(tr("config.telegram_token_invalid", path=CONFIG_FILE))
 
 
 def validate_notification_config(
@@ -705,24 +757,16 @@ def validate_notification_config(
     has_chat_id = bool(telegram_chat_id)
 
     if has_token != has_chat_id:
-        raise ConfigError(
-            "Niepelna konfiguracja Telegrama: potrzebujesz jednoczesnie "
-            "TELEGRAM_BOT_TOKEN i TELEGRAM_CHAT_ID (albo obu, albo zadnego z "
-            f"nich). Aktualnie ustawiony jest tylko "
-            f"{'TELEGRAM_BOT_TOKEN' if has_token else 'TELEGRAM_CHAT_ID'}."
-        )
+        raise ConfigError(tr(
+            "config.telegram_incomplete",
+            setting="TELEGRAM_BOT_TOKEN" if has_token else "TELEGRAM_CHAT_ID",
+        ))
 
     telegram_enabled = has_token and has_chat_id
 
     if smtp_mode == "disabled":
         if not telegram_enabled:
-            raise ConfigError(
-                "Brak skonfigurowanego kanalu powiadomien: SMTP_MODE='disabled' "
-                "wylacza wysylke e-mail, a Telegram nie jest skonfigurowany "
-                "(TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID). Skonfiguruj albo e-mail "
-                "(ustaw SMTP_MODE na 'gmail', 'local587' albo 'exim' i wypelnij "
-                "wymagane pola SMTP), albo kompletny Telegram - patrz README."
-            )
+            raise ConfigError(tr("config.no_notification_channel"))
         return
 
     missing = []
@@ -735,13 +779,10 @@ def validate_notification_config(
         missing.append("EMAIL_TO")
 
     if missing:
-        raise ConfigError(
-            f"SMTP_MODE='{smtp_mode}' wymaga uzupelnienia w {CONFIG_FILE} "
-            f"nastepujacych pol: {', '.join(missing)}. Jesli nie chcesz "
-            "uzywac e-maila, ustaw SMTP_MODE=disabled i skonfiguruj "
-            "kompletny Telegram (TELEGRAM_BOT_TOKEN i TELEGRAM_CHAT_ID) - "
-            "patrz README."
-        )
+        raise ConfigError(tr(
+            "config.smtp_fields_missing", mode=smtp_mode, path=CONFIG_FILE,
+            fields=", ".join(missing),
+        ))
 
 
 # ---------------- USER SETTINGS (from ~/.config/ikea-okazje.env) ----------------
@@ -809,7 +850,7 @@ NORMALIZED_EXCLUDE: list = []
 
 # Shutdown signal for daemon mode; signal handlers are installed only by run_daemon().
 SHUTDOWN_EVENT = threading.Event()
-# Request to check offers right away (/sprawdz): set by handle_command(),
+# Request to check offers right away (/check): set by handle_command(),
 # consumed by run_daemon() and by main() in cron mode.
 FORCE_CHECK_REQUESTED = threading.Event()
 
@@ -1122,7 +1163,7 @@ def get_last_check_started_at() -> "float | None":
 
 
 def record_check_started(now=None) -> None:
-    """Saves the start of a real check - the minimum /sprawdz interval
+    """Saves the start of a real check - the minimum /check interval
     also applies between cron runs. A write error is only logged:
     the in-memory value still protects this process."""
     DYNAMIC_STATE["last_check_started_at"] = time.time() if now is None else now
@@ -1171,7 +1212,7 @@ def initialize_runtime() -> None:
     channels, loads the dynamic state and sets the global settings.
     Called by main() before anything else; tests may call it with their
     own HOME. Every call builds the globals from scratch (no appending)."""
-    global ENV
+    global ENV, UI_LANGUAGE
     global BASE_STORE_IDS, BASE_SEARCH_TERMS, BASE_SEARCH_ARTICLE_NUMBERS
     global MIN_DISCOUNT_PERCENT, MAX_PRICE, KEYWORDS_EXCLUDE, MATCH_WHOLE_WORDS
     global ALERT_EXISTING_ON_FIRST_RUN, SMTP_MODE, VERIFY_TLS
@@ -1184,7 +1225,17 @@ def initialize_runtime() -> None:
     global DYNAMIC_STATE, SEARCH_TERMS, SEARCH_ARTICLE_NUMBERS, STORE_IDS
     global NORMALIZED_TERMS, WHOLE_WORD_TERM_PATTERNS, NORMALIZED_EXCLUDE
 
+    # Errors before UI_LANGUAGE is known (e.g. in .env itself) use the default language.
+    UI_LANGUAGE = DEFAULT_UI_LANGUAGE
     ENV = load_env_file(CONFIG_FILE)
+
+    # First, so that the following configuration errors are in the chosen language.
+    UI_LANGUAGE = parse_ui_language(ENV.get("UI_LANGUAGE"))
+    if not (ENV.get("UI_LANGUAGE") or "").strip():
+        log(
+            f"UI_LANGUAGE is not set in {CONFIG_FILE} - bot replies and notifications "
+            "are in English. Add UI_LANGUAGE=pl for Polish (UI_LANGUAGE=en hides this message)."
+        )
 
     # Country before stores: it defines the meaning of a number without a prefix.
     COUNTRY_LANGUAGES = parse_country_languages(ENV.get("COUNTRY_LANGUAGES"))
@@ -1310,7 +1361,8 @@ def _strip_ikea_prefix(name: str) -> str:
 
 
 def store_display_name(store_id, country=None) -> str:
-    """Store name without the "IKEA " prefix, or "Sklep <number>"; a store outside
+    """Store name without the "IKEA " prefix, or "Store <number>"
+    (store.fallback_name); a store outside
     COUNTRY gets the country code, e.g. "Berlin-Lichtenberg (DE)". store_id is
     a key from STORE_IDS ("de:324") or a number from the API together with country."""
     if country is None:
@@ -1322,7 +1374,7 @@ def store_display_name(store_id, country=None) -> str:
         name = _strip_ikea_prefix(info["name"])
     else:
         name = (cached_store_catalog(country) or {}).get(number)
-        name = _strip_ikea_prefix(name) if name else f"Sklep {number}"
+        name = _strip_ikea_prefix(name) if name else tr("store.fallback_name", number=number)
     if country != COUNTRY:
         name += f" ({country.upper()})"
     return name
@@ -1436,7 +1488,7 @@ def get_store_catalog(country, now=None) -> tuple:
         return entry["stores"], None
     stale = entry["stores"] if entry else None
     if blocking_backoff_active() is not None:
-        return stale, "IKEA ograniczyla zapytania (backoff po HTTP 403/429)"
+        return stale, tr("catalog.backoff_active")
     try:
         stores = fetch_store_catalog(country)
     except Exception as exc:
@@ -2087,35 +2139,42 @@ def record_last_matches(matching_offers: list, incomplete_store_ids) -> None:
 def format_offer_group_email(group: dict) -> str:
     """Formats an offer group for e-mail: shared description + list of items."""
     s = group["shared"]
-    discount_txt = f"{s['discount_percent']}%" if s.get("discount_percent") is not None else "n/d"
+    discount_txt = f"{s['discount_percent']}%" if s.get("discount_percent") is not None else tr("notify.value.na")
     lines = [
-        f"Produkt: {s['title']} - {s['description']}",
-        f"Cena: {s['price']} {s['currency']} (cena wyjsciowa: {s['original_price']} {s['currency']}, rabat: {discount_txt})",
-        f"Stan: {s['condition']} ({s.get('condition_desc', '')})",
-        f"Powod przeceny: {s.get('reason_discount', '')}",
-        f"Info: {s.get('additional_info', '')}",
-        f"Numer artykulu: {', '.join(s.get('article_numbers') or [])}",
-        f"Sklep (storeId): {s['store_id']} - {offer_store_name(s)}",
-        f"Zdjecie: {s.get('hero_image', '')}",
+        tr("notify.email.product", title=s["title"], description=s["description"]),
+        tr(
+            "notify.email.price",
+            price=s["price"],
+            currency=s["currency"],
+            original_price=s["original_price"],
+            discount=discount_txt,
+        ),
+        tr("notify.email.condition", condition=s["condition"], condition_desc=s.get("condition_desc", "")),
+        tr("notify.email.reason_discount", reason=s.get("reason_discount", "")),
+        tr("notify.email.additional_info", info=s.get("additional_info", "")),
+        tr("notify.email.article_numbers", article_numbers=", ".join(s.get("article_numbers") or [])),
+        tr("notify.email.store", store_id=s["store_id"], store_name=offer_store_name(s)),
+        tr("notify.email.image", image=s.get("hero_image", "")),
     ]
     items = group["items"]
     if len(items) == 1:
         item = items[0]
-        lines.append(f"Numer oferty: {item['offer_number']}")
+        lines.append(tr("notify.email.offer_number", offer_number=item["offer_number"]))
         if item.get("reservation_link"):
-            lines.append(f"Link do rezerwacji: {item['reservation_link']}")
+            lines.append(tr("notify.email.reservation_link", link=item["reservation_link"]))
         else:
-            lines.append(
-                "Rezerwacja: otwórz stronę \"Okazje na Okrągło online\", "
-                "wybierz właściwy sklep i znajdź ofertę po numerze oferty."
-            )
+            lines.append(tr("notify.email.reservation_hint"))
     else:
-        lines.append(f"{len(items)} sztuk(i):")
+        lines.append(tr_n("notify.email.items_count", len(items)))
         for item in items:
             if item.get("reservation_link"):
-                lines.append(f"  - oferta {item['offer_number']} — {item['reservation_link']}")
+                lines.append("  - " + tr(
+                    "notify.email.item_link",
+                    offer_number=item["offer_number"],
+                    link=item["reservation_link"],
+                ))
             else:
-                lines.append(f"  - oferta {item['offer_number']} — link niedostepny")
+                lines.append("  - " + tr("notify.email.item_no_link", offer_number=item["offer_number"]))
     return "\n".join(lines)
 
 
@@ -2144,14 +2203,14 @@ def deliver_email_message(subject: str, body: str) -> None:
 def send_email(new_offers) -> None:
     groups = group_offers_for_notification(new_offers)
     titles = ", ".join(sorted({g["shared"]["title"] for g in groups if g["shared"].get("title")}))
-    subject = f"IKEA Okazje: nowa oferta - {titles}"
+    subject = tr("notify.email.subject", titles=titles)
 
     blocks = [format_offer_group_email(g) for g in groups]
     countries = sorted({offer_country(o) for o in new_offers}) or [COUNTRY]
     body = (
-        "Znaleziono nowe oferty dla: " + ", ".join(SEARCH_TERMS) + "\n\n"
+        tr("notify.email.intro", search_terms=", ".join(SEARCH_TERMS)) + "\n\n"
         + "\n\n".join(blocks)
-        + "\n\nSprawdz strone:\n"
+        + "\n\n" + tr("notify.email.check_page") + "\n"
         + "\n".join(second_hand_page_url(country) for country in countries)
     )
 
@@ -2207,18 +2266,24 @@ def _safe_truncate_html(raw_text: str, max_escaped_len: int) -> str:
 
 def _format_meta_line_telegram(shared: dict) -> str:
     currency = escape_html(str(shared["currency"])) if shared.get("currency") is not None else ""
-    condition = escape_html(str(shared["condition"])) if shared.get("condition") is not None else "n/d"
-    price_txt = escape_html(str(shared["price"])) if shared.get("price") is not None else "n/d"
-    original_price_txt = escape_html(str(shared["original_price"])) if shared.get("original_price") is not None else "n/d"
-    discount_txt = f"{shared['discount_percent']}%" if shared.get("discount_percent") is not None else "n/d"
+    not_available = escape_html(tr("notify.value.na"))
+    condition = escape_html(str(shared["condition"])) if shared.get("condition") is not None else not_available
+    price_txt = escape_html(str(shared["price"])) if shared.get("price") is not None else not_available
+    original_price_txt = escape_html(str(shared["original_price"])) if shared.get("original_price") is not None else not_available
+    discount_txt = f"{shared['discount_percent']}%" if shared.get("discount_percent") is not None else not_available
     if shared.get("store_id"):
         store_name = escape_html(offer_store_name(shared))
     else:
-        store_name = "brak"
+        store_name = escape_html(tr("notify.value.none"))
 
-    return (
-        f"{store_name} | {price_txt} {currency} "
-        f"(z {original_price_txt}, rabat {discount_txt}) | stan: {condition}"
+    return tr(
+        "notify.telegram.meta_line",
+        store_name=store_name,
+        price=price_txt,
+        currency=currency,
+        original_price=original_price_txt,
+        discount=discount_txt,
+        condition=condition,
     )
 
 
@@ -2275,12 +2340,12 @@ def _format_group_header_telegram(shared: dict, max_len: int = None) -> str:
 def _format_offer_item_telegram(item: dict) -> str:
     """Formats a single offer item (number + link) for Telegram."""
     offer_number = item.get("offer_number")
-    offer_number_txt = escape_html(str(offer_number)) if offer_number else "brak"
+    offer_number_txt = escape_html(str(offer_number)) if offer_number else escape_html(tr("notify.value.none"))
     if item.get("reservation_link"):
         safe_link = escape_html_attr(item["reservation_link"])
-        return f'• oferta {offer_number_txt} — <a href="{safe_link}">Rezerwuj</a>'
+        return "• " + tr("notify.telegram.item_link", offer_number=offer_number_txt, link=safe_link)
     else:
-        return f"• oferta {offer_number_txt} — link niedostępny"
+        return "• " + tr("notify.telegram.item_no_link", offer_number=offer_number_txt)
 
 
 # The Telegram API limit is 4096 characters; we use a safety margin.
@@ -2309,7 +2374,8 @@ def split_telegram_messages_with_previews(groups: list) -> list:
     - every offer (number + full link) is in exactly one message, and the
       split never cuts a tag, an entity or an offer line;
     - the full title has priority: a group that is too large is split into
-      several messages with a repeated "(cd.)" header; the description is
+      several messages with a repeated continuation header
+      (notify.telegram.continued); the description is
       shortened first, the title only as a last resort, always before HTML
       escaping;
     - an offer line that does not fit even with the minimal header raises
@@ -2317,7 +2383,8 @@ def split_telegram_messages_with_previews(groups: list) -> list:
     if not groups:
         return []
 
-    banner = "<b>IKEA Okazje - nowa oferta</b>"
+    banner = tr("notify.telegram.banner")
+    continued_label = tr("notify.telegram.continued")
     separator = "\n\n"
 
     # Pre-validation: every offer must fit together with the minimal header.
@@ -2326,12 +2393,12 @@ def split_telegram_messages_with_previews(groups: list) -> list:
         min_hdr = _minimal_group_header_telegram(shared)
         min_overhead = len(banner) + len(separator) + len(min_hdr) + len("\n")
         if len(group["items"]) > 1:
-            min_overhead += len("(cd.)\n")
+            min_overhead += len(continued_label) + len("\n")
 
         for item in group["items"]:
             item_line = _format_offer_item_telegram(item)
             if len(item_line) + min_overhead > TELEGRAM_SAFE_LIMIT:
-                offer_num = item.get("offer_number") or item.get("offer_uuid") or "brak"
+                offer_num = item.get("offer_number") or item.get("offer_uuid") or "none"
                 raise ValueError(
                     f"Offer line {offer_num} is too long ({len(item_line)} chars) "
                     f"to fit in the Telegram message limit ({TELEGRAM_SAFE_LIMIT} chars) "
@@ -2354,7 +2421,7 @@ def split_telegram_messages_with_previews(groups: list) -> list:
             items_overhead = len("\n") + len(item_lines[0])
             count_label = ""
         else:
-            count_label = f"{len(items)} nowych sztuk:"
+            count_label = tr_n("notify.telegram.items_count", len(items))
             items_overhead = len("\n") + len(count_label) + sum(1 + len(l) for l in item_lines)
 
         full_hdr = _format_group_header_telegram(shared)
@@ -2405,9 +2472,9 @@ def split_telegram_messages_with_previews(groups: list) -> list:
         while continuation_idx < len(item_lines):
             first_item_line = item_lines[continuation_idx]
             if continuation_idx == 0:
-                label = f"\n{len(items)} nowych sztuk:" if len(items) > 1 else ""
+                label = ("\n" + tr_n("notify.telegram.items_count", len(items))) if len(items) > 1 else ""
             else:
-                label = "\n(cd.)"
+                label = "\n" + continued_label
 
             avail_for_hdr = (
                 TELEGRAM_SAFE_LIMIT
@@ -2478,7 +2545,7 @@ def _hide_telegram_token(text) -> str:
     text = str(text)
     if TELEGRAM_BOT_TOKEN:
         for form in (TELEGRAM_BOT_TOKEN, repr(TELEGRAM_BOT_TOKEN)[1:-1]):
-            text = text.replace(form, "[ukryte]")
+            text = text.replace(form, "[hidden]")
     return text
 
 
@@ -2632,20 +2699,32 @@ def send_telegram(new_offers) -> None:
 # Alert about access to the API as a whole (not about offers). State in the
 # 'ikea_access_notification' block, same channels as for offers.
 
-ACCESS_OUTAGE_EMAIL_SUBJECT = "IKEA Okazje: brak dostepu (HTTP 403/429)"
-ACCESS_OUTAGE_MESSAGE = (
-    "IKEA odrzuca zapytania monitora (HTTP 403/429).\n"
-    "Monitor nadal dziala, ale aktualnie nie moze pobrac ofert.\n"
-    "Kolejne identyczne bledy nie beda wysylaly nastepnych powiadomien."
-)
-ACCESS_OUTAGE_TELEGRAM_MESSAGE = "⚠️ " + ACCESS_OUTAGE_MESSAGE
+# The texts are functions (not constants), so they are produced at send time
+# in the configured UI_LANGUAGE.
 
-ACCESS_RECOVERY_EMAIL_SUBJECT = "IKEA Okazje: dostep odzyskany"
-ACCESS_RECOVERY_MESSAGE = (
-    "Monitor IKEA ponownie moze pobierac oferty.\n"
-    "Dostep do danych zostal odzyskany."
-)
-ACCESS_RECOVERY_TELEGRAM_MESSAGE = "✅ " + ACCESS_RECOVERY_MESSAGE
+
+def access_outage_email_subject() -> str:
+    return tr("access.outage.email_subject")
+
+
+def access_outage_message() -> str:
+    return tr("access.outage.message")
+
+
+def access_outage_telegram_message() -> str:
+    return "⚠️ " + access_outage_message()
+
+
+def access_recovery_email_subject() -> str:
+    return tr("access.recovery.email_subject")
+
+
+def access_recovery_message() -> str:
+    return tr("access.recovery.message")
+
+
+def access_recovery_telegram_message() -> str:
+    return "✅ " + access_recovery_message()
 
 
 def notify_status_message(email_subject: str, email_body: str, telegram_text: str) -> list:
@@ -2704,7 +2783,7 @@ def handle_access_notification_state(all_stores_blocked: bool, blocked_status_co
 
         # Second consecutive such cycle - confirmed, send the alert.
         errors = notify_status_message(
-            ACCESS_OUTAGE_EMAIL_SUBJECT, ACCESS_OUTAGE_MESSAGE, ACCESS_OUTAGE_TELEGRAM_MESSAGE
+            access_outage_email_subject(), access_outage_message(), access_outage_telegram_message()
         )
         for err in errors:
             log(f"ERROR sending access lost alert ({err})", to_stderr=True)
@@ -2732,7 +2811,7 @@ def handle_access_notification_state(all_stores_blocked: bool, blocked_status_co
             return  # there was no access loss
 
         errors = notify_status_message(
-            ACCESS_RECOVERY_EMAIL_SUBJECT, ACCESS_RECOVERY_MESSAGE, ACCESS_RECOVERY_TELEGRAM_MESSAGE
+            access_recovery_email_subject(), access_recovery_message(), access_recovery_telegram_message()
         )
         for err in errors:
             log(f"ERROR sending access restored alert ({err})", to_stderr=True)
@@ -2776,39 +2855,43 @@ CYCLE_SKIPPED = "skipped"
 CYCLE_HEALTHY = "healthy"
 CYCLE_UNHEALTHY = "unhealthy"
 
-HEALTH_ALERT_EMAIL_SUBJECT = "IKEA Okazje: monitor nie dziala poprawnie"
-HEALTH_RECOVERY_EMAIL_SUBJECT = "IKEA Okazje: monitor znow dziala"
-HEALTH_RECOVERY_MESSAGE = (
-    "Monitor IKEA znow poprawnie sprawdza oferty.\n"
-    "Ostatni cykl zakonczyl sie bez bledow."
-)
+# Functions (not constants): texts are produced at send time in UI_LANGUAGE.
+
+
+def health_alert_email_subject() -> str:
+    return tr("health.alert.email_subject")
+
+
+def health_recovery_email_subject() -> str:
+    return tr("health.recovery.email_subject")
+
+
+def health_recovery_message() -> str:
+    return tr("health.recovery.message")
 
 
 def format_local_timestamp(epoch) -> str:
-    """Local time 'YYYY-MM-DD HH:MM:SS', 'nigdy' for None or 'nieznany
-    czas' for non-numbers and out-of-range values - it also receives values
-    from state files, which may be corrupted."""
+    """Local time 'YYYY-MM-DD HH:MM:SS', 'never' (health.time.never) for None
+    or 'unknown time' (health.time.unknown) for non-numbers and out-of-range
+    values - it also receives values from state files, which may be
+    corrupted."""
     if epoch is None:
-        return "nigdy"
+        return tr("health.time.never")
     if isinstance(epoch, bool) or not isinstance(epoch, (int, float)):
-        return "nieznany czas"
+        return tr("health.time.unknown")
     try:
         return datetime.fromtimestamp(epoch).strftime("%Y-%m-%d %H:%M:%S")
     except (OverflowError, ValueError, OSError):
-        return "nieznany czas"
+        return tr("health.time.unknown")
 
 
 def build_health_alert_message(state: dict) -> str:
     """Monitor failure alert text (plain; escaped by the caller for Telegram)."""
-    return (
-        "Monitor IKEA nie moze poprawnie sprawdzic ofert.\n"
-        f"Kolejne nieudane cykle: {state['consecutive_failed_cycles']}\n"
-        "Ostatnie udane sprawdzenie: "
-        f"{format_local_timestamp(state['last_successful_check_at'])}\n"
-        f"Ostatni blad: {state['last_error'] or 'brak opisu'}\n"
-        "Szczegoly w logach: journalctl -u ikea-okazje (systemd) albo plik "
-        "logu z crona.\n"
-        "Kolejne nieudane cykle nie beda wysylaly nastepnych powiadomien."
+    return tr(
+        "health.alert.message",
+        failed_cycles=state["consecutive_failed_cycles"],
+        last_success=format_local_timestamp(state["last_successful_check_at"]),
+        last_error=state["last_error"] or tr("health.error.no_description"),
     )
 
 
@@ -2820,7 +2903,8 @@ def exception_text(exc: BaseException) -> str:
 def describe_store_errors(store_errors: dict) -> str:
     """Short description of store errors for the 'health' block."""
     return "; ".join(
-        f"sklep {store_id}: {exception_text(exc)}" for store_id, exc in store_errors.items()
+        tr("health.error.store", store_id=store_id, error=exception_text(exc))
+        for store_id, exc in store_errors.items()
     )
 
 
@@ -2830,7 +2914,7 @@ def sanitize_error_description(text: str) -> str:
     text = str(text)
     for secret in (TELEGRAM_BOT_TOKEN, SMTP_PASS):
         if secret:
-            text = text.replace(secret, "[ukryte]")
+            text = text.replace(secret, "[hidden]")
     text = re.sub(r"https?://\S+", "[url]", text)
     text = " ".join(text.split())
     if len(text) > HEALTH_LAST_ERROR_MAX_CHARS:
@@ -2861,10 +2945,11 @@ def update_health_state(outcome: str, error_description=None) -> None:
         state["last_error"] = None
         state["last_successful_check_at"] = time.time()
         if state["alert_active"]:
+            recovery_message = health_recovery_message()
             errors = notify_status_message(
-                HEALTH_RECOVERY_EMAIL_SUBJECT,
-                HEALTH_RECOVERY_MESSAGE,
-                "✅ " + escape_html(HEALTH_RECOVERY_MESSAGE),
+                health_recovery_email_subject(),
+                recovery_message,
+                "✅ " + escape_html(recovery_message),
             )
             for err in errors:
                 log(f"ERROR sending monitor recovery notification ({err})", to_stderr=True)
@@ -2875,7 +2960,7 @@ def update_health_state(outcome: str, error_description=None) -> None:
         return
 
     state["consecutive_failed_cycles"] += 1
-    state["last_error"] = sanitize_error_description(error_description or "nieznany blad")
+    state["last_error"] = sanitize_error_description(error_description or tr("health.error.unknown"))
     failed_cycles = state["consecutive_failed_cycles"]
     log(
         f"Failed monitor cycle ({failed_cycles} in a row): {state['last_error']}",
@@ -2894,7 +2979,7 @@ def update_health_state(outcome: str, error_description=None) -> None:
     elif alert_due:
         message = build_health_alert_message(state)
         errors = notify_status_message(
-            HEALTH_ALERT_EMAIL_SUBJECT, message, "⚠️ " + escape_html(message)
+            health_alert_email_subject(), message, "⚠️ " + escape_html(message)
         )
         for err in errors:
             log(f"ERROR sending monitor failure alert ({err})", to_stderr=True)
@@ -2969,28 +3054,28 @@ def command_addressed_to_this_bot(suffix: str) -> bool:
     return suffix.lower() == username.lower()
 
 
-# /oferty: limits for a single group, so that each one fits in a message.
+# /offers (/oferty): limits for a single group, so that each one fits in a message.
 LAST_MATCHES_MAX_LINKS_PER_GROUP = 10
 LAST_MATCHES_GROUP_HEADER_MAX_CHARS = 600
 
 
 def _store_list_text(store_ids) -> str:
-    """'Wroclaw (294), Sklep 999 (999)' - HTML-escaped."""
+    """'Wroclaw (294), Store 999 (999)' - HTML-escaped."""
     return ", ".join(
         f"{escape_html(store_display_name(sid))} ({escape_html(str(sid))})" for sid in store_ids
     )
 
 
 def _format_last_match_item(item: dict) -> str:
-    """'Rezerwuj' link, or the offer number if there is no link. Only https -
+    """'Reserve' link, or the offer number if there is no link. Only https -
     the matches file may have been edited by hand."""
     link = item.get("reservation_link")
     if isinstance(link, str) and link.startswith("https://"):
-        return f'<a href="{escape_html_attr(link)}">Rezerwuj</a>'
+        return f'<a href="{escape_html_attr(link)}">{tr("cmd.offers.reserve")}</a>'
     offer_number = item.get("offer_number")
     if offer_number:
-        return f"oferta {escape_html(str(offer_number))}"
-    return "oferta bez numeru"
+        return tr("cmd.offers.item_number", number=escape_html(str(offer_number)))
+    return tr("cmd.offers.item_no_number")
 
 
 def _format_last_matches_group(group: dict) -> str:
@@ -2999,50 +3084,61 @@ def _format_last_matches_group(group: dict) -> str:
     )
     items = group["items"]
     shown = items[:LAST_MATCHES_MAX_LINKS_PER_GROUP]
-    line = f"Sztuk: {len(items)} - " + ", ".join(_format_last_match_item(i) for i in shown)
+    links = ", ".join(_format_last_match_item(i) for i in shown)
     if len(items) > len(shown):
-        line += f" i jeszcze {len(items) - len(shown)}"
+        line = tr(
+            "cmd.offers.group_items_more",
+            count=len(items), links=links, more=len(items) - len(shown),
+        )
+    else:
+        line = tr("cmd.offers.group_items", count=len(items), links=links)
     return f"{header}\n{line}"
 
 
 def format_last_matches_message() -> str:
-    """Reply to /oferty: matches from LAST_MATCHES_FILE, grouped as in
+    """Reply to /offers (/oferty): matches from LAST_MATCHES_FILE, grouped as in
     notifications, in a single message (groups that do not fit are only
     counted)."""
     try:
         data = load_last_matches()
     except (OSError, ValueError) as exc:
         log(f"ERROR reading {LAST_MATCHES_FILE}: {exception_text(exc)}", to_stderr=True)
-        return (
-            "Nie udalo sie odczytac zapisanych dopasowan - plik zostanie "
-            "nadpisany przy nastepnym sprawdzeniu ofert."
-        )
+        return tr("cmd.offers.read_error")
     if data is None:
-        return "Brak danych - jeszcze nie bylo sprawdzenia ofert."
+        return tr("cmd.offers.no_data")
 
     checked_at = data["checked_at"]
-    checked_txt = format_local_timestamp(checked_at) if checked_at is not None else "nieznany czas"
+    checked_txt = (
+        format_local_timestamp(checked_at) if checked_at is not None
+        else tr("cmd.common.unknown_time")
+    )
     offers = data["offers"]
     groups = group_offers_for_notification(offers)
     lines = [
-        f"<b>Dopasowania z ostatniego sprawdzenia</b> ({checked_txt})",
-        "Lista wg slow kluczowych i numerow z chwili tego sprawdzenia.",
+        tr("cmd.offers.header", time=checked_txt),
+        tr("cmd.offers.list_note"),
     ]
     if data["incomplete_store_ids"]:
         lines.append(
-            "Uwaga: brak danych ze sklepow: "
-            f"{_store_list_text(data['incomplete_store_ids'])} - ich ofert moze tu brakowac."
+            tr(
+                "cmd.offers.incomplete_stores",
+                stores=_store_list_text(data["incomplete_store_ids"]),
+            )
         )
     if not offers:
         lines.append("")
-        lines.append("Brak dopasowan w tym sprawdzeniu.")
+        lines.append(tr("cmd.offers.no_matches"))
         return "\n".join(lines)
-    lines.append(f"Ofert: {len(offers)}, produktow: {len(groups)}.")
+    lines.append(tr("cmd.offers.summary", offers=len(offers), products=len(groups)))
 
     separator = "\n\n"
     # Room for the note about skipped groups, reserved before every
-    # group except the last one.
-    tail_reserve = len(separator) + len(f"... i jeszcze {len(groups)} produktow")
+    # group except the last one. The plural form depends on the number,
+    # so reserve for the longest possible note.
+    tail_reserve = len(separator) + max(
+        (len(tr_n("cmd.offers.more_products", count)) for count in range(1, len(groups) + 1)),
+        default=0,
+    )
     parts = ["\n".join(lines)]
     length = len(parts[0])
     for index, group in enumerate(groups):
@@ -3054,7 +3150,7 @@ def format_last_matches_message() -> str:
         length += len(separator) + len(block)
     hidden = len(groups) - (len(parts) - 1)
     if hidden:
-        parts.append(f"... i jeszcze {hidden} produktow")
+        parts.append(tr_n("cmd.offers.more_products", hidden))
     return separator.join(parts)
 
 
@@ -3063,25 +3159,25 @@ def _format_status_check_lines() -> list:
     matches, backoff and monitor failure alert."""
     health = get_health_state()
     last_ok = health["last_successful_check_at"]
-    lines = [
-        "Ostatnie udane sprawdzenie: "
-        + (format_local_timestamp(last_ok) if last_ok is not None else "jeszcze nie bylo")
-    ]
+    if last_ok is not None:
+        lines = [tr("cmd.status.last_success", time=format_local_timestamp(last_ok))]
+    else:
+        lines = [tr("cmd.status.last_success_never")]
     try:
         data = load_last_matches()
     except (OSError, ValueError):
-        lines.append("Dopasowania w ostatnim sprawdzeniu: brak danych (plik nieczytelny)")
+        lines.append(tr("cmd.status.matches_unreadable"))
     else:
         if data is None:
-            lines.append("Dopasowania w ostatnim sprawdzeniu: brak danych")
+            lines.append(tr("cmd.status.matches_no_data"))
         else:
             checked_at = data["checked_at"]
             checked_txt = (
-                format_local_timestamp(checked_at) if checked_at is not None else "nieznany czas"
+                format_local_timestamp(checked_at) if checked_at is not None
+                else tr("cmd.common.unknown_time")
             )
             lines.append(
-                f"Dopasowania w ostatnim sprawdzeniu ({checked_txt}): "
-                f"{len(data['offers'])} - lista: /oferty"
+                tr("cmd.status.matches", time=checked_txt, count=len(data["offers"]))
             )
     if blocking_backoff_active() is not None:
         backoff = get_blocking_backoff_state()
@@ -3090,100 +3186,122 @@ def _format_status_check_lines() -> list:
             else "HTTP 403/429"
         )
         lines.append(
-            f"Backoff po blokadzie IKEA ({code_txt}): sprawdzanie wstrzymane do "
-            f"{format_local_timestamp(backoff.next_allowed_check_at)}"
+            tr(
+                "cmd.status.backoff",
+                code=code_txt,
+                time=format_local_timestamp(backoff.next_allowed_check_at),
+            )
         )
     if health["alert_active"]:
         lines.append(
-            "Alert o awarii monitora aktywny. Ostatni blad: "
-            f"{escape_html(health['last_error'] or 'brak opisu')}"
+            tr(
+                "cmd.status.alert_active",
+                error=escape_html(health["last_error"] or tr("cmd.status.no_error_description")),
+            )
         )
     return lines
 
 
 def format_status_message() -> str:
-    lines = ["<b>Aktualny monitoring:</b>", "", "Aktywne sklepy:"]
+    lines = [tr("cmd.status.header"), "", tr("cmd.status.stores_header")]
     if STORE_IDS:
         for sid in STORE_IDS:
             lines.append(f"- {escape_html(store_display_name(sid))} ({escape_html(str(sid))})")
     else:
-        lines.append("(brak - monitoring nie pobierze zadnych ofert)")
+        lines.append(tr("cmd.stores.none_active"))
     lines.append("")
-    lines.append(f"Slowa kluczowe: {escape_html(', '.join(SEARCH_TERMS)) or '(brak)'}")
     lines.append(
-        "Dopasowanie slow: "
-        + ("cale slowa (MATCH_WHOLE_WORDS)" if MATCH_WHOLE_WORDS else "fragment tekstu")
+        tr(
+            "cmd.status.keywords",
+            terms=escape_html(", ".join(SEARCH_TERMS)) or tr("cmd.common.none"),
+        )
     )
-    lines.append(f"Numery artykulu: {escape_html(', '.join(SEARCH_ARTICLE_NUMBERS)) or '(brak)'}")
+    lines.append(
+        tr(
+            "cmd.status.match_mode",
+            mode=(
+                tr("cmd.status.match_mode_whole_words") if MATCH_WHOLE_WORDS
+                else tr("cmd.status.match_mode_substring")
+            ),
+        )
+    )
+    lines.append(
+        tr(
+            "cmd.status.article_numbers",
+            numbers=escape_html(", ".join(SEARCH_ARTICLE_NUMBERS)) or tr("cmd.common.none"),
+        )
+    )
     if KEYWORDS_EXCLUDE:
-        lines.append(f"Czarna lista: {escape_html(', '.join(KEYWORDS_EXCLUDE))}")
+        lines.append(tr("cmd.status.exclude", terms=escape_html(", ".join(KEYWORDS_EXCLUDE))))
     if MIN_DISCOUNT_PERCENT is not None:
-        lines.append(f"Min. rabat: {MIN_DISCOUNT_PERCENT}%")
+        lines.append(tr("cmd.status.min_discount", percent=MIN_DISCOUNT_PERCENT))
     if MAX_PRICE is not None:
-        label = "Maks. cena (pozostale waluty)" if MAX_PRICE_BY_CURRENCY else "Maks. cena"
-        lines.append(f"{label}: {MAX_PRICE}")
+        if MAX_PRICE_BY_CURRENCY:
+            lines.append(tr("cmd.status.max_price_other_currencies", price=MAX_PRICE))
+        else:
+            lines.append(tr("cmd.status.max_price", price=MAX_PRICE))
     for currency, limit in sorted(MAX_PRICE_BY_CURRENCY.items()):
-        lines.append(f"Maks. cena {escape_html(currency)}: {limit}")
-    lines.append(f"Tryb pracy: {escape_html(RUN_MODE)}")
+        lines.append(
+            tr("cmd.status.max_price_currency", currency=escape_html(currency), limit=limit)
+        )
+    lines.append(tr("cmd.status.run_mode", mode=escape_html(RUN_MODE)))
     if CHECK_HOURS is None:
-        lines.append("Okno sprawdzania (CHECK_HOURS): bez ograniczen")
+        lines.append(tr("cmd.status.check_hours_unlimited"))
     else:
         state_txt = (
-            "teraz otwarte" if within_check_hours()
-            else f"teraz zamkniete, otwarcie {check_hours_opening_text()}"
+            tr("cmd.status.check_hours_open") if within_check_hours()
+            else tr("cmd.status.check_hours_closed", opening=check_hours_opening_text())
         )
-        lines.append(f"Okno sprawdzania (CHECK_HOURS): {format_check_hours()} - {state_txt}")
+        lines.append(
+            tr("cmd.status.check_hours", hours=format_check_hours(), state=state_txt)
+        )
     lines.append("")
     lines.extend(_format_status_check_lines())
     return "\n".join(lines)
 
 
 def _active_stores_lines() -> list:
-    lines = ["<b>Aktywne sklepy:</b>"]
+    lines = [tr("cmd.stores.active_header")]
     if STORE_IDS:
         for sid in STORE_IDS:
             lines.append(f"- {escape_html(store_display_name(sid))} ({escape_html(str(sid))})")
     else:
-        lines.append("(brak - monitoring nie pobierze zadnych ofert)")
+        lines.append(tr("cmd.stores.none_active"))
     return lines
 
 
 def _other_countries_hint() -> str:
-    return (
-        "Sklepy w innym kraju: /sklepy &lt;kraj&gt; [miasto], np. /sklepy de "
-        f"albo /sklepy de berlin. Kraje: {supported_countries_text()}."
-    )
+    return tr("cmd.stores.other_countries_hint", countries=supported_countries_text())
 
 
 def format_stores_message() -> str:
-    """/sklepy without an argument: active stores and stores of country COUNTRY."""
+    """/stores (/sklepy) without an argument: active stores and stores of country COUNTRY."""
     lines = _active_stores_lines()
     lines.append("")
     builtin = BUILTIN_STORES.get(COUNTRY)
     if builtin:
-        lines.append("<b>Wszystkie dostepne sklepy:</b>")
+        lines.append(tr("cmd.stores.all_header"))
         for sid in builtin:
             lines.append(f"- {escape_html(store_display_name(sid))} ({escape_html(sid)})")
         example_add = next(iter(builtin))
-        lines.append(f"Pelna lista z ikea.com (takze nowe sklepy): /sklepy {escape_html(COUNTRY)}")
+        lines.append(tr("cmd.stores.full_list", country=escape_html(COUNTRY)))
     else:
         lines.append(
-            f"<b>Sklepy ({escape_html(COUNTRY.upper())}):</b> lista z ikea.com - "
-            f"/sklepy {escape_html(COUNTRY)}"
+            tr(
+                "cmd.stores.country_list",
+                country_code=escape_html(COUNTRY.upper()),
+                country=escape_html(COUNTRY),
+            )
         )
         example_add = "&lt;ID&gt;"
     lines.append("")
-    lines.append(
-        f"Uzyj /dodajsklep &lt;ID&gt;, np. /dodajsklep {example_add}, zeby dodac sklep, "
-        "albo /usunsklep &lt;ID&gt;, zeby go usunac. Sklep z innego kraju: "
-        "/dodajsklep de:324."
-    )
+    lines.append(tr("cmd.stores.usage", example=example_add))
     lines.append(_other_countries_hint())
     return "\n".join(lines)
 
 
 def format_country_stores_message(country: str, phrase: str = "") -> str:
-    """/sklepy <country> [phrase]: stores of a country (built-in or from ikea.com),
+    """/stores <country> [phrase]: stores of a country (built-in or from ikea.com),
     optionally only those whose name contains the phrase."""
     country = country.lower()
     safe_cc = escape_html(country.upper())
@@ -3195,13 +3313,14 @@ def format_country_stores_message(country: str, phrase: str = "") -> str:
         stores = {**{sid: info["name"] for sid, info in builtin.items()}, **(stores or {})}
     else:
         if stores is None:
-            return (
-                f"Nie udalo sie pobrac listy sklepow IKEA ({safe_cc}): "
-                f"{escape_html(error or 'nieznany blad')}. Sprobuj pozniej albo dodaj "
-                f"sklep po numerze: /dodajsklep {escape_html(country)}:&lt;numer&gt;."
+            return tr(
+                "cmd.country_stores.fetch_failed",
+                country_code=safe_cc,
+                error=escape_html(error or tr("cmd.common.unknown_error")),
+                country=escape_html(country),
             )
         if error:
-            note = "Uwaga: lista moze byc nieaktualna (nie udalo sie jej odswiezyc)."
+            note = tr("cmd.country_stores.stale")
     wanted = normalize_text(phrase)
     entries = sorted(
         (
@@ -3210,19 +3329,21 @@ def format_country_stores_message(country: str, phrase: str = "") -> str:
         ),
         key=lambda entry: normalize_text(entry[0]),
     )
-    title = f"<b>Sklepy IKEA ({safe_cc})"
-    title += f", fraza '{escape_html(phrase)}':</b>" if phrase else ":</b>"
+    if phrase:
+        title = tr("cmd.country_stores.title_phrase", country_code=safe_cc, phrase=escape_html(phrase))
+    else:
+        title = tr("cmd.country_stores.title", country_code=safe_cc)
     lines = [title]
     if note:
         lines.append(note)
     if not entries:
-        lines.append("(brak pasujacych sklepow)")
+        lines.append(tr("cmd.country_stores.no_match"))
     example = (
         escape_html(store_key(country, entries[0][1])) if entries
-        else f"{escape_html(country)}:&lt;numer&gt;"
+        else tr("cmd.country_stores.example_placeholder", country=escape_html(country))
     )
-    footer = f"Dodaj: /dodajsklep {example}"
-    # Reserve for the "... i jeszcze N" line and the blank line before the footer.
+    footer = tr("cmd.country_stores.footer", example=example)
+    # Reserve for the "... and N more" line and the blank line before the footer.
     length = sum(len(line) + 1 for line in lines) + len(footer) + 100
     shown = 0
     for name, sid in entries:
@@ -3234,8 +3355,11 @@ def format_country_stores_message(country: str, phrase: str = "") -> str:
         shown += 1
     if shown < len(entries):
         lines.append(
-            f"... i jeszcze {len(entries) - shown} - zawez liste, np. "
-            f"/sklepy {escape_html(country)} &lt;miasto&gt;"
+            tr(
+                "cmd.country_stores.more",
+                count=len(entries) - shown,
+                country=escape_html(country),
+            )
         )
     lines.append("")
     lines.append(footer)
@@ -3243,7 +3367,7 @@ def format_country_stores_message(country: str, phrase: str = "") -> str:
 
 
 def handle_stores_command(arg: str) -> str:
-    """/sklepy [country] [phrase] or /sklepy <phrase> (stores of country COUNTRY)."""
+    """/stores [country] [phrase] or /stores <phrase> (stores of country COUNTRY)."""
     if not arg:
         return format_stores_message()
     first, _, rest = arg.partition(" ")
@@ -3261,23 +3385,22 @@ def _catalog_number(stores, number: str) -> str:
 
 
 def handle_add_store_command(arg: str) -> str:
-    """/dodajsklep <number> or <country>:<number>. A store from the built-in list
-    (Poland) is validated without a request to IKEA; any other - against the
-    store list from ikea.com. If the list cannot be fetched: in a country with
-    a built-in list the store is rejected, elsewhere - added with a warning. A
-    store from a country without online offers (circular_online_warning())
-    also gets a warning."""
+    """/addstore (/dodajsklep) <number> or <country>:<number>. A store from the
+    built-in list (Poland) is validated without a request to IKEA; any other -
+    against the store list from ikea.com. If the list cannot be fetched: in a
+    country with a built-in list the store is rejected, elsewhere - added with
+    a warning. A store from a country without online offers
+    (circular_online_warning()) also gets a warning."""
     safe_arg = escape_html(arg)
     ref = parse_store_ref(arg)
     if ref is None:
-        return (
-            f"Nieprawidlowy ID sklepu '{safe_arg}' - podaj numer, np. /dodajsklep 1224, "
-            "albo kraj i numer, np. /dodajsklep de:324."
-        )
+        return tr("cmd.add_store.invalid_id", arg=safe_arg)
     country, number = ref
     if market_language(country) is None:
-        return (
-            f"Nieznany kraj '{escape_html(country)}'. Kraje: {supported_countries_text()}."
+        return tr(
+            "cmd.add_store.unknown_country",
+            country=escape_html(country),
+            countries=supported_countries_text(),
         )
     warning = None
     builtin = BUILTIN_STORES.get(country)
@@ -3288,27 +3411,31 @@ def handle_add_store_command(arg: str) -> str:
         number = _catalog_number(stores, number)
         if builtin is not None and number not in (stores or {}):
             # Country with a built-in list: do not add without confirmation.
-            return f"Nieznany ID sklepu '{safe_arg}'.\n\n" + format_stores_message()
+            return tr("cmd.add_store.unknown_id", arg=safe_arg) + "\n\n" + format_stores_message()
         if stores is not None and number not in stores:
-            return (
-                f"Nieznany ID sklepu '{safe_arg}' w kraju {escape_html(country.upper())}. "
-                f"Lista: /sklepy {escape_html(country)} [miasto]"
+            return tr(
+                "cmd.add_store.unknown_id_in_country",
+                arg=safe_arg,
+                country_code=escape_html(country.upper()),
+                country=escape_html(country),
             )
         if stores is None:
-            warning = (
-                f"Uwaga: nie udalo sie sprawdzic numeru na liscie sklepow IKEA "
-                f"({escape_html(error or 'nieznany blad')}). Jesli numer jest bledny, "
-                f"nastepne sprawdzenie zglosi blad tego sklepu - usuniesz go przez "
-                f"/usunsklep {escape_html(store_key(country, number))}."
+            warning = tr(
+                "cmd.add_store.unverified",
+                error=escape_html(error or tr("cmd.common.unknown_error")),
+                store=escape_html(store_key(country, number)),
             )
     key = store_key(country, number)
     safe_key = escape_html(key)
     if key in STORE_IDS:
-        return f"{escape_html(store_display_name(key))} ({safe_key}) juz jest aktywny."
+        return tr(
+            "cmd.add_store.already_active",
+            name=escape_html(store_display_name(key)), store=safe_key,
+        )
     STORE_IDS.append(key)
     DYNAMIC_STATE["store_ids"] = STORE_IDS
     save_dynamic_state(DYNAMIC_STATE)
-    reply = f"Dodano sklep {escape_html(store_display_name(key))} ({safe_key}) do monitoringu."
+    reply = tr("cmd.add_store.added", name=escape_html(store_display_name(key)), store=safe_key)
     for note in (warning, circular_online_warning(country)):
         if note:
             reply += "\n\n" + note
@@ -3322,119 +3449,114 @@ def circular_online_warning(country) -> "str | None":
         return None
     safe_country = escape_html(country.upper())
     if country in IKEA_MARKET_LANGUAGES:
-        return (
-            f"Uwaga: przy sprawdzeniu {CIRCULAR_ONLINE_CHECKED_AT} IKEA nie miala "
-            f"w kraju {safe_country} ofert \"Okazji na okraglo\" online, wiec monitor "
-            "moze nic nie znajdowac."
+        return tr(
+            "cmd.add_store.circular_offline",
+            checked_at=CIRCULAR_ONLINE_CHECKED_AT, country=safe_country,
         )
-    return (
-        f"Uwaga: kraj {safe_country} jest spoza wbudowanej listy - nie wiadomo, "
-        "czy IKEA sprzedaje tam \"Okazje na okraglo\" online."
-    )
+    return tr("cmd.add_store.circular_unknown_country", country=safe_country)
 
 
 def format_help_message() -> str:
-    return (
-        "<b>Komendy:</b>\n"
-        "/dodaj &lt;slowo&gt; - dodaj slowo kluczowe\n"
-        "/usun &lt;slowo&gt; - usun slowo kluczowe\n"
-        "/numer &lt;nr&gt; - dodaj numer artykulu\n"
-        "/usunnumer &lt;nr&gt; - usun numer artykulu\n"
-        "/sklepy [kraj] [miasto] - pokaz aktywne i dostepne sklepy, np. /sklepy de\n"
-        "/dodajsklep &lt;ID&gt; - dodaj sklep do monitoringu (z innego kraju: de:324)\n"
-        "/usunsklep &lt;ID&gt; - usun sklep z monitoringu\n"
-        "/status - pokaz aktualny monitoring i stan sprawdzania\n"
-        "/oferty - dopasowania z ostatniego sprawdzenia\n"
-        f"/sprawdz - sprawdz oferty teraz (najczesciej co {MIN_CHECK_INTERVAL_SECONDS // 60} min)\n"
-        "/pomoc - ta lista"
-    )
+    return tr("cmd.help.text", minutes=MIN_CHECK_INTERVAL_SECONDS // 60)
 
 
 def handle_command(cmd: str, arg: str) -> str:
     """Returns the reply text. Modifies the global SEARCH_TERMS/
-    SEARCH_ARTICLE_NUMBERS/STORE_IDS and saves DYNAMIC_STATE when needed."""
+    SEARCH_ARTICLE_NUMBERS/STORE_IDS and saves DYNAMIC_STATE when needed.
+    Accepts both Polish and English command names."""
     global SEARCH_TERMS, SEARCH_ARTICLE_NUMBERS, STORE_IDS
 
     arg = arg.strip()
 
     if cmd in ("/dodaj", "/add"):
         if not arg:
-            return "Podaj slowo do dodania, np. /dodaj stall"
+            return tr("cmd.add.missing_arg")
         safe_arg = escape_html(arg)
         if normalize_text(arg) in NORMALIZED_TERMS:
-            return f"'{safe_arg}' juz jest na liscie."
+            return tr("cmd.add.already_listed", term=safe_arg)
         SEARCH_TERMS.append(arg)
         refresh_normalized_terms()
         DYNAMIC_STATE["search_terms"] = SEARCH_TERMS
         save_dynamic_state(DYNAMIC_STATE)
-        return f"Dodano '{safe_arg}'. Aktualna lista: {escape_html(', '.join(SEARCH_TERMS))}"
+        return tr("cmd.add.added", term=safe_arg, terms=escape_html(", ".join(SEARCH_TERMS)))
 
     if cmd in ("/usun", "/remove"):
         if not arg:
-            return "Podaj slowo do usuniecia, np. /usun stall"
+            return tr("cmd.remove.missing_arg")
         safe_arg = escape_html(arg)
         norm_arg = normalize_text(arg)
         new_terms = [t for t in SEARCH_TERMS if normalize_text(t) != norm_arg]
         if len(new_terms) == len(SEARCH_TERMS):
-            return f"'{safe_arg}' nie bylo na liscie."
+            return tr("cmd.remove.not_listed", term=safe_arg)
         SEARCH_TERMS = new_terms
         refresh_normalized_terms()
         DYNAMIC_STATE["search_terms"] = SEARCH_TERMS
         save_dynamic_state(DYNAMIC_STATE)
-        return f"Usunieto '{safe_arg}'. Aktualna lista: {escape_html(', '.join(SEARCH_TERMS)) or '(brak)'}"
+        return tr(
+            "cmd.remove.removed",
+            term=safe_arg,
+            terms=escape_html(", ".join(SEARCH_TERMS)) or tr("cmd.common.none"),
+        )
 
-    if cmd == "/numer":
+    if cmd in ("/numer", "/number"):
         if not arg:
-            return "Podaj numer artykulu, np. /numer 90557419"
+            return tr("cmd.number.missing_arg")
         normalized_arg = normalize_article_number(arg)
         safe_arg = escape_html(arg)
         if not normalized_arg:
-            return f"'{safe_arg}' nie zawiera zadnej cyfry - podaj poprawny numer artykulu."
+            return tr("cmd.number.no_digits", number=safe_arg)
         if normalized_arg in SEARCH_ARTICLE_NUMBERS:
-            return f"Numer '{safe_arg}' juz jest na liscie."
+            return tr("cmd.number.already_listed", number=safe_arg)
         SEARCH_ARTICLE_NUMBERS.append(normalized_arg)
         DYNAMIC_STATE["search_article_numbers"] = SEARCH_ARTICLE_NUMBERS
         save_dynamic_state(DYNAMIC_STATE)
-        return f"Dodano numer '{safe_arg}'. Aktualna lista: {escape_html(', '.join(SEARCH_ARTICLE_NUMBERS))}"
+        return tr(
+            "cmd.number.added",
+            number=safe_arg,
+            numbers=escape_html(", ".join(SEARCH_ARTICLE_NUMBERS)),
+        )
 
-    if cmd == "/usunnumer":
+    if cmd in ("/usunnumer", "/removenumber"):
         if not arg:
-            return "Podaj numer artykulu do usuniecia, np. /usunnumer 90557419"
+            return tr("cmd.remove_number.missing_arg")
         normalized_arg = normalize_article_number(arg)
         safe_arg = escape_html(arg)
         if not normalized_arg or normalized_arg not in SEARCH_ARTICLE_NUMBERS:
-            return f"Numeru '{safe_arg}' nie bylo na liscie."
+            return tr("cmd.remove_number.not_listed", number=safe_arg)
         SEARCH_ARTICLE_NUMBERS = [n for n in SEARCH_ARTICLE_NUMBERS if n != normalized_arg]
         DYNAMIC_STATE["search_article_numbers"] = SEARCH_ARTICLE_NUMBERS
         save_dynamic_state(DYNAMIC_STATE)
-        return f"Usunieto numer '{safe_arg}'. Aktualna lista: {escape_html(', '.join(SEARCH_ARTICLE_NUMBERS)) or '(brak)'}"
+        return tr(
+            "cmd.remove_number.removed",
+            number=safe_arg,
+            numbers=escape_html(", ".join(SEARCH_ARTICLE_NUMBERS)) or tr("cmd.common.none"),
+        )
 
     if cmd in ("/sklepy", "/stores"):
         return handle_stores_command(arg)
 
     if cmd in ("/dodajsklep", "/addstore"):
         if not arg:
-            return "Podaj ID sklepu, np. /dodajsklep 1224\n\n" + format_stores_message()
+            return tr("cmd.add_store.missing_arg") + "\n\n" + format_stores_message()
         return handle_add_store_command(arg)
 
     if cmd in ("/usunsklep", "/removestore"):
         if not arg:
-            return "Podaj ID sklepu do usuniecia, np. /usunsklep 294"
+            return tr("cmd.remove_store.missing_arg")
         ref = parse_store_ref(arg)
         store_id = store_key(*ref) if ref is not None and arg not in STORE_IDS else arg
         safe_store_id = escape_html(store_id)
         if store_id not in STORE_IDS:
-            return f"Sklep '{safe_store_id}' nie jest aktywny."
+            return tr("cmd.remove_store.not_active", store=safe_store_id)
         STORE_IDS = [s for s in STORE_IDS if s != store_id]
         DYNAMIC_STATE["store_ids"] = STORE_IDS
         save_dynamic_state(DYNAMIC_STATE)
-        reply = f"Usunieto sklep {escape_html(store_display_name(store_id))} ({safe_store_id}) z monitoringu."
+        reply = tr(
+            "cmd.remove_store.removed",
+            name=escape_html(store_display_name(store_id)), store=safe_store_id,
+        )
         if not STORE_IDS:
-            reply += (
-                "\n\nUwaga: nie masz juz zadnych aktywnych sklepow - monitoring "
-                "nie pobierze zadnych ofert, dopoki nie dodasz przynajmniej "
-                "jednego (/dodajsklep &lt;ID&gt;)."
-            )
+            reply += "\n\n" + tr("cmd.remove_store.none_left")
         return reply
 
     if cmd in ("/status", "/lista"):
@@ -3449,7 +3571,7 @@ def handle_command(cmd: str, arg: str) -> str:
     if cmd in ("/pomoc", "/help", "/start"):
         return format_help_message()
 
-    return f"Nieznana komenda: {escape_html(cmd)}\n\n{format_help_message()}"
+    return tr("cmd.unknown", command=escape_html(cmd)) + "\n\n" + format_help_message()
 
 
 def handle_telegram_updates(long_poll_seconds: int = 0) -> None:
@@ -3489,7 +3611,7 @@ def handle_telegram_updates(long_poll_seconds: int = 0) -> None:
         try:
             reply = handle_command(cmd, arg)
         except Exception as exc:
-            reply = f"Blad przy obsludze komendy: {exc}"
+            reply = tr("cmd.error", error=exc)
 
         try:
             telegram_send_message(reply, chat_id=chat_id, disable_preview=True)
@@ -3498,7 +3620,6 @@ def handle_telegram_updates(long_poll_seconds: int = 0) -> None:
 
     if updates:
         save_telegram_offset(max_update_id + 1)
-
 
 # ---------------- JITTER AND EXPONENTIAL BACKOFF ----------------
 # The backoff state is updated in every cycle. The daemon schedules the next
@@ -3614,7 +3735,7 @@ def update_blocking_backoff_state(store_errors: dict) -> BackoffState:
         )
 
         retry_after_txt = (
-            f"{retry_after_seconds:.0f}s" if retry_after_seconds is not None else "brak"
+            f"{retry_after_seconds:.0f}s" if retry_after_seconds is not None else "none"
         )
         log(
             f"Block/rate limit HTTP {', '.join(str(c) for c in blocked_codes)}: "
@@ -3685,7 +3806,9 @@ def run_ikea_check_cycle() -> int:
             to_stderr=True,
         )
         exit_code, outcome = 1, CYCLE_UNHEALTHY
-        error_description = f"nieoczekiwany blad: {type(exc).__name__}: {exc}"
+        error_description = tr(
+            "check.cycle.error.unexpected", error_type=type(exc).__name__, error=exc
+        )
     LAST_CYCLE_SUMMARY.update(exit_code=exit_code, outcome=outcome, error=error_description)
 
     try:
@@ -3716,19 +3839,19 @@ def _run_check_cycle() -> tuple:
             "No active keywords or article numbers - "
             "offer monitoring is paused."
         )
-        summary["skip_reason"] = "brak slow kluczowych i numerow artykulow"
+        summary["skip_reason"] = tr("check.skip_reason.no_search_terms")
         return 0, CYCLE_SKIPPED, None
 
     if STORE_IDS:
         record_check_started()
     else:
-        summary["skip_reason"] = "brak aktywnych sklepow"
+        summary["skip_reason"] = tr("check.skip_reason.no_stores")
 
     try:
         content, store_errors = fetch_all_offers()
     except Exception as exc:
         log(f"API request error: {exc}", to_stderr=True)
-        return 1, CYCLE_UNHEALTHY, f"blad zapytania do API: {exception_text(exc)}"
+        return 1, CYCLE_UNHEALTHY, tr("check.cycle.error.api_request", error=exception_text(exc))
 
     update_blocking_backoff_state(store_errors)
     summary["failed_store_ids"] = [str(store_id) for store_id in store_errors]
@@ -3783,7 +3906,7 @@ def _run_check_cycle() -> tuple:
         # valid JSON with a wrong structure (e.g. a list instead of an object).
         log(f"State file read error: {exc}", to_stderr=True)
         return (1, *_outcome_with_state_error(
-            fetch_outcome, fetch_error, f"plik stanu (odczyt): {exception_text(exc)}"
+            fetch_outcome, fetch_error, tr("check.cycle.error.state_read", error=exception_text(exc))
         ))
 
     seen_uuids = state["seen"]
@@ -3796,7 +3919,7 @@ def _run_check_cycle() -> tuple:
         except OSError as exc:
             log(f"State file write error: {exc}", to_stderr=True)
             return (3, *_outcome_with_state_error(
-                fetch_outcome, fetch_error, f"plik stanu (zapis): {exception_text(exc)}"
+                fetch_outcome, fetch_error, tr("check.cycle.error.state_write", error=exception_text(exc))
             ))
         log(
             "First run: state saved without sending an alert. "
@@ -3880,7 +4003,7 @@ def _run_check_cycle() -> tuple:
     except OSError as exc:
         log(f"State file write error: {exc}", to_stderr=True)
         return (3, *_outcome_with_state_error(
-            fetch_outcome, fetch_error, f"plik stanu (zapis): {exception_text(exc)}"
+            fetch_outcome, fetch_error, tr("check.cycle.error.state_write", error=exception_text(exc))
         ))
 
     if any_channel_failed:
@@ -3943,9 +4066,9 @@ def log_cron_backoff_skip(remaining_seconds: float) -> None:
 # Server local time. now (datetime) can be injected in tests.
 
 def format_check_hours() -> str:
-    """'8:00-22:00' or 'bez ograniczen'."""
+    """'8:00-22:00' or tr('check.hours.unrestricted') ('no restrictions')."""
     if CHECK_HOURS is None:
-        return "bez ograniczen"
+        return tr("check.hours.unrestricted")
     start, end = CHECK_HOURS
     return f"{start}:00-{end}:00"
 
@@ -3997,7 +4120,7 @@ def request_forced_check(now_wall_clock=None) -> str:
     403/429 is in progress, less than MIN_CHECK_INTERVAL_SECONDS has passed since
     the start of the last check, or a request is already waiting. Returns the reply."""
     if FORCE_CHECK_REQUESTED.is_set():
-        return "Sprawdzenie ofert jest juz zaplanowane - wynik przyjdzie w osobnej wiadomosci."
+        return tr("check.request.already_scheduled")
     now_wall_clock = time.time() if now_wall_clock is None else now_wall_clock
     if blocking_backoff_active(now_wall_clock) is not None:
         backoff = get_blocking_backoff_state()
@@ -4005,58 +4128,54 @@ def request_forced_check(now_wall_clock=None) -> str:
             f"HTTP {backoff.last_status_code}" if backoff.last_status_code is not None
             else "HTTP 403/429"
         )
-        return (
-            f"IKEA ograniczyla zapytania ({code_txt}) - trwa backoff, sprawdzenie "
-            f"bedzie mozliwe po {format_local_timestamp(backoff.next_allowed_check_at)}."
+        return tr(
+            "check.request.backoff_active",
+            code=code_txt,
+            until=format_local_timestamp(backoff.next_allowed_check_at),
         )
     wait_seconds = seconds_until_forced_check_allowed(now_wall_clock)
     if wait_seconds > 0:
-        return (
-            "Ostatnie sprawdzenie ofert zaczelo sie mniej niz "
-            f"{MIN_CHECK_INTERVAL_SECONDS // 60} min temu - /sprawdz bedzie mozliwe po "
-            f"{format_local_timestamp(now_wall_clock + wait_seconds)}."
+        return tr(
+            "check.request.too_soon",
+            minutes=MIN_CHECK_INTERVAL_SECONDS // 60,
+            until=format_local_timestamp(now_wall_clock + wait_seconds),
         )
     FORCE_CHECK_REQUESTED.set()
     log("Telegram: request to check offers right away (/sprawdz).")
-    return "Sprawdzam oferty teraz, wynik przyjdzie w osobnej wiadomosci."
+    return tr("check.request.started")
 
 
 def _escaped_error_text(error) -> str:
     """Error description for a Telegram message: no secrets or URLs, escaped."""
-    return escape_html(sanitize_error_description(error or "nieznany blad"))
+    return escape_html(sanitize_error_description(error or tr("check.summary.unknown_error")))
 
 
 def format_forced_check_summary(summary: dict) -> str:
     """Short summary of an on-demand cycle (LAST_CYCLE_SUMMARY)."""
     if summary.get("skip_reason"):
-        return f"Sprawdzenie pominiete: {escape_html(summary['skip_reason'])}."
+        return tr("check.summary.skipped", reason=escape_html(summary["skip_reason"]))
     if summary.get("blocked_status_code") is not None:
-        return (
-            f"Sprawdzenie nieudane: IKEA odrzucila zapytania "
-            f"(HTTP {summary['blocked_status_code']}). Kolejna proba po backoffie - "
-            "szczegoly w /status."
-        )
+        return tr("check.summary.blocked", status_code=summary["blocked_status_code"])
     if summary.get("matches") is None:
-        return f"Sprawdzenie nieudane: {_escaped_error_text(summary.get('error'))}"
+        return tr("check.summary.failed", error=_escaped_error_text(summary.get("error")))
 
     new_offers = summary.get("new_offers")
     new_txt = "?" if new_offers is None else str(new_offers)
     lines = [
-        f"Sprawdzono: {summary['matches']} dopasowan, {new_txt} nowych (powiadomienia "
-        "o nowych ofertach ida osobno). Lista: /oferty"
+        tr_n("check.summary.checked", summary["matches"], new_offers=new_txt)
     ]
     if summary.get("first_run"):
-        lines.append("Pierwsze sprawdzenie: obecne oferty zapisano jako znane, bez powiadomien.")
+        lines.append(tr("check.summary.first_run"))
     if summary.get("failed_store_ids"):
-        lines.append(
-            "Uwaga: nie udalo sie pobrac sklepow: "
-            f"{_store_list_text(summary['failed_store_ids'])}."
-        )
+        lines.append(tr(
+            "check.summary.failed_stores",
+            stores=_store_list_text(summary["failed_store_ids"]),
+        ))
     exit_code = summary.get("exit_code")
     if exit_code == 2:
-        lines.append("Czesc powiadomien nie zostala wyslana - szczegoly w logach.")
+        lines.append(tr("check.summary.partial_delivery"))
     elif exit_code not in (0, None):
-        lines.append(f"Blad: {_escaped_error_text(summary.get('error'))}")
+        lines.append(tr("check.summary.error", error=_escaped_error_text(summary.get("error"))))
     return "\n".join(lines)
 
 
@@ -4102,15 +4221,15 @@ def run_daemon() -> int:
     install_shutdown_signal_handlers()
     long_polling = TELEGRAM_ENABLED and TELEGRAM_LONG_POLL_SECONDS > 0
     if not TELEGRAM_ENABLED:
-        telegram_txt = "Telegram wylaczony"
+        telegram_txt = "Telegram disabled"
     elif long_polling:
-        telegram_txt = f"Telegram: long polling do {TELEGRAM_LONG_POLL_SECONDS}s"
+        telegram_txt = f"Telegram: long polling up to {TELEGRAM_LONG_POLL_SECONDS}s"
     else:
-        telegram_txt = f"Telegram co {TELEGRAM_POLL_INTERVAL_SECONDS}s"
+        telegram_txt = f"Telegram every {TELEGRAM_POLL_INTERVAL_SECONDS}s"
     log(
         f"Starting in daemon mode (IKEA every ~{CHECK_INTERVAL_SECONDS}s "
         f"+/-{CHECK_INTERVAL_JITTER_PERCENT}% jitter, CHECK_HOURS window: "
-        f"{format_check_hours()}, {telegram_txt})."
+        f"{format_check_hours() if CHECK_HOURS else 'no restrictions'}, {telegram_txt})."
     )
 
     # A restart does not reset an active backoff - we respect the saved deadline.
@@ -4283,6 +4402,637 @@ def main() -> int:
         )
         return 0
     return run_check_cycle_now(forced)
+
+
+# ---------------- UI TEXTS (see tr() and tr_n()) ----------------
+# One dict per language, same keys. Templates use str.format() named fields
+# (literal braces doubled); values are HTML-escaped by the caller where needed.
+# Plural keys end with the category from PLURAL_RULES (en: .one/.other,
+# pl: .one/.few/.many). English command names in "en", Polish in "pl";
+# handle_command() accepts both. tests check that the languages match.
+MESSAGES = {
+    "en": {
+        "access.outage.email_subject": "IKEA Okazje: no access (HTTP 403/429)",
+        "access.outage.message": (
+            "IKEA is rejecting the monitor's requests (HTTP 403/429).\n"
+            "The monitor is still running, but it currently cannot fetch offers.\n"
+            "Further identical errors will not send more notifications."
+        ),
+        "access.recovery.email_subject": "IKEA Okazje: access restored",
+        "access.recovery.message": (
+            "The IKEA monitor can fetch offers again.\n"
+            "Access to the data has been restored."
+        ),
+        "catalog.backoff_active": "IKEA limited requests (backoff after HTTP 403/429)",
+        "check.cycle.error.api_request": "API request error: {error}",
+        "check.cycle.error.state_read": "state file (read): {error}",
+        "check.cycle.error.state_write": "state file (write): {error}",
+        "check.cycle.error.unexpected": "unexpected error: {error_type}: {error}",
+        "check.hours.unrestricted": "no restrictions",
+        "check.request.already_scheduled": (
+            "An offer check is already scheduled - the result will come in a separate message."
+        ),
+        "check.request.backoff_active": (
+            "IKEA has limited requests ({code}) - backoff in progress, a check will be possible "
+            "after {until}."
+        ),
+        "check.request.started": "Checking offers now, the result will come in a separate message.",
+        "check.request.too_soon": (
+            "The last offer check started less than {minutes} min ago - /check will be possible "
+            "after {until}."
+        ),
+        "check.skip_reason.no_search_terms": "no keywords or article numbers",
+        "check.skip_reason.no_stores": "no active stores",
+        "check.summary.blocked": (
+            "Check failed: IKEA rejected the requests (HTTP {status_code}). Next attempt after "
+            "the backoff - details in /status."
+        ),
+        "check.summary.checked.one": (
+            "Checked: {n} match, {new_offers} new (notifications about new offers are sent "
+            "separately). List: /offers"
+        ),
+        "check.summary.checked.other": (
+            "Checked: {n} matches, {new_offers} new (notifications about new offers are sent "
+            "separately). List: /offers"
+        ),
+        "check.summary.error": "Error: {error}",
+        "check.summary.failed": "Check failed: {error}",
+        "check.summary.failed_stores": "Warning: failed to fetch stores: {stores}.",
+        "check.summary.first_run": "First check: current offers saved as known, no notifications.",
+        "check.summary.partial_delivery": "Some notifications were not sent - details in the logs.",
+        "check.summary.skipped": "Check skipped: {reason}.",
+        "check.summary.unknown_error": "unknown error",
+        "cmd.add.added": "Added '{term}'. Current list: {terms}",
+        "cmd.add.already_listed": "'{term}' is already on the list.",
+        "cmd.add.missing_arg": "Enter a keyword to add, e.g. /add stall",
+        "cmd.add_store.added": "Added store {name} ({store}) to monitoring.",
+        "cmd.add_store.already_active": "{name} ({store}) is already active.",
+        "cmd.add_store.circular_offline": (
+            "Warning: at the check on {checked_at} IKEA had no \"Circular hub\" offers online in "
+            "{country}, so the monitor may find nothing."
+        ),
+        "cmd.add_store.circular_unknown_country": (
+            "Warning: country {country} is not on the built-in list - it is unknown whether IKEA "
+            "sells \"Circular hub\" items online there."
+        ),
+        "cmd.add_store.invalid_id": (
+            "Invalid store ID '{arg}' - enter a number, e.g. /addstore 1224, or a country and a "
+            "number, e.g. /addstore de:324."
+        ),
+        "cmd.add_store.missing_arg": "Enter a store ID, e.g. /addstore 1224",
+        "cmd.add_store.unknown_country": "Unknown country '{country}'. Countries: {countries}.",
+        "cmd.add_store.unknown_id": "Unknown store ID '{arg}'.",
+        "cmd.add_store.unknown_id_in_country": (
+            "Unknown store ID '{arg}' in country {country_code}. List: /stores {country} [city]"
+        ),
+        "cmd.add_store.unverified": (
+            "Warning: could not check the number against the IKEA store list ({error}). If the "
+            "number is wrong, the next check will report an error for this store - remove it "
+            "with /removestore {store}."
+        ),
+        "cmd.common.none": "(none)",
+        "cmd.common.unknown_error": "unknown error",
+        "cmd.common.unknown_time": "unknown time",
+        "cmd.country_stores.example_placeholder": "{country}:&lt;number&gt;",
+        "cmd.country_stores.fetch_failed": (
+            "Could not fetch the IKEA store list ({country_code}): {error}. Try again later or "
+            "add the store by number: /addstore {country}:&lt;number&gt;."
+        ),
+        "cmd.country_stores.footer": "Add: /addstore {example}",
+        "cmd.country_stores.more": (
+            "... and {count} more - narrow the list, e.g. /stores {country} &lt;city&gt;"
+        ),
+        "cmd.country_stores.no_match": "(no matching stores)",
+        "cmd.country_stores.stale": "Note: the list may be outdated (it could not be refreshed).",
+        "cmd.country_stores.title": "<b>IKEA stores ({country_code}):</b>",
+        "cmd.country_stores.title_phrase": "<b>IKEA stores ({country_code}), phrase '{phrase}':</b>",
+        "cmd.error": "Error while handling the command: {error}",
+        "cmd.help.text": (
+            "<b>Commands:</b>\n"
+            "/add &lt;word&gt; - add a keyword\n"
+            "/remove &lt;word&gt; - remove a keyword\n"
+            "/number &lt;no&gt; - add an article number\n"
+            "/removenumber &lt;no&gt; - remove an article number\n"
+            "/stores [country] [city] - show active and available stores, e.g. /stores de\n"
+            "/addstore &lt;ID&gt; - add a store to monitoring (from another country: de:324)\n"
+            "/removestore &lt;ID&gt; - remove a store from monitoring\n"
+            "/status - show current monitoring and check status\n"
+            "/offers - matches from the last check\n"
+            "/check - check offers now (at most once every {minutes} min)\n"
+            "/help - this list\n"
+            "Polish command names (/dodaj, /sklepy, ...) work too."
+        ),
+        "cmd.number.added": "Added number '{number}'. Current list: {numbers}",
+        "cmd.number.already_listed": "Number '{number}' is already on the list.",
+        "cmd.number.missing_arg": "Enter an article number, e.g. /number 90557419",
+        "cmd.number.no_digits": "'{number}' contains no digits - enter a valid article number.",
+        "cmd.offers.group_items": "Items: {count} - {links}",
+        "cmd.offers.group_items_more": "Items: {count} - {links} and {more} more",
+        "cmd.offers.header": "<b>Matches from the last check</b> ({time})",
+        "cmd.offers.incomplete_stores": (
+            "Note: no data from stores: {stores} - their offers may be missing here."
+        ),
+        "cmd.offers.item_no_number": "offer without a number",
+        "cmd.offers.item_number": "offer {number}",
+        "cmd.offers.list_note": "Based on the keywords and numbers at the time of that check.",
+        "cmd.offers.more_products.one": "... and {n} more product",
+        "cmd.offers.more_products.other": "... and {n} more products",
+        "cmd.offers.no_data": "No data - offers have not been checked yet.",
+        "cmd.offers.no_matches": "No matches in this check.",
+        "cmd.offers.read_error": (
+            "Could not read the saved matches - the file will be overwritten at the next offer "
+            "check."
+        ),
+        "cmd.offers.reserve": "Reserve",
+        "cmd.offers.summary": "Offers: {offers}, products: {products}.",
+        "cmd.remove.missing_arg": "Enter a keyword to remove, e.g. /remove stall",
+        "cmd.remove.not_listed": "'{term}' was not on the list.",
+        "cmd.remove.removed": "Removed '{term}'. Current list: {terms}",
+        "cmd.remove_number.missing_arg": "Enter an article number to remove, e.g. /removenumber 90557419",
+        "cmd.remove_number.not_listed": "Number '{number}' was not on the list.",
+        "cmd.remove_number.removed": "Removed number '{number}'. Current list: {numbers}",
+        "cmd.remove_store.missing_arg": "Enter a store ID to remove, e.g. /removestore 294",
+        "cmd.remove_store.none_left": (
+            "Warning: you have no active stores left - monitoring will not fetch any offers "
+            "until you add at least one (/addstore &lt;ID&gt;)."
+        ),
+        "cmd.remove_store.not_active": "Store '{store}' is not active.",
+        "cmd.remove_store.removed": "Removed store {name} ({store}) from monitoring.",
+        "cmd.status.alert_active": "Monitor failure alert active. Last error: {error}",
+        "cmd.status.article_numbers": "Article numbers: {numbers}",
+        "cmd.status.backoff": "Backoff after an IKEA block ({code}): checks paused until {time}",
+        "cmd.status.check_hours": "Check window (CHECK_HOURS): {hours} - {state}",
+        "cmd.status.check_hours_closed": "closed now, opens {opening}",
+        "cmd.status.check_hours_open": "open now",
+        "cmd.status.check_hours_unlimited": "Check window (CHECK_HOURS): no restrictions",
+        "cmd.status.exclude": "Blacklist: {terms}",
+        "cmd.status.header": "<b>Current monitoring:</b>",
+        "cmd.status.keywords": "Keywords: {terms}",
+        "cmd.status.last_success": "Last successful check: {time}",
+        "cmd.status.last_success_never": "Last successful check: none yet",
+        "cmd.status.match_mode": "Keyword matching: {mode}",
+        "cmd.status.match_mode_substring": "part of text",
+        "cmd.status.match_mode_whole_words": "whole words (MATCH_WHOLE_WORDS)",
+        "cmd.status.matches": "Matches in the last check ({time}): {count} - list: /offers",
+        "cmd.status.matches_no_data": "Matches in the last check: no data",
+        "cmd.status.matches_unreadable": "Matches in the last check: no data (file unreadable)",
+        "cmd.status.max_price": "Max. price: {price}",
+        "cmd.status.max_price_currency": "Max. price {currency}: {limit}",
+        "cmd.status.max_price_other_currencies": "Max. price (other currencies): {price}",
+        "cmd.status.min_discount": "Min. discount: {percent}%",
+        "cmd.status.no_error_description": "no description",
+        "cmd.status.run_mode": "Run mode: {mode}",
+        "cmd.status.stores_header": "Active stores:",
+        "cmd.stores.active_header": "<b>Active stores:</b>",
+        "cmd.stores.all_header": "<b>All available stores:</b>",
+        "cmd.stores.country_list": "<b>Stores ({country_code}):</b> list from ikea.com - /stores {country}",
+        "cmd.stores.full_list": "Full list from ikea.com (including new stores): /stores {country}",
+        "cmd.stores.none_active": "(none - monitoring will not fetch any offers)",
+        "cmd.stores.other_countries_hint": (
+            "Stores in another country: /stores &lt;country&gt; [city], e.g. /stores de or "
+            "/stores de berlin. Countries: {countries}."
+        ),
+        "cmd.stores.usage": (
+            "Use /addstore &lt;ID&gt;, e.g. /addstore {example}, to add a store, or /removestore "
+            "&lt;ID&gt; to remove it. Store from another country: /addstore de:324."
+        ),
+        "cmd.unknown": "Unknown command: {command}",
+        "config.check_hours_invalid": (
+            "Invalid CHECK_HOURS in {path}: '{value}' - expected the format H-H with whole hours "
+            "from 0 to 24 and a different start and end, e.g. 8-22 or 22-6."
+        ),
+        "config.country_invalid": (
+            "Invalid COUNTRY in {path}: '{value}'. Expected a two-letter IKEA country code: "
+            "{countries} (add another country with COUNTRY_LANGUAGES, e.g. "
+            "COUNTRY_LANGUAGES=xx:en)."
+        ),
+        "config.country_languages_invalid": (
+            "Invalid COUNTRY_LANGUAGES in {path}: '{value}'. Expected comma-separated "
+            "country:language entries, e.g. ch:fr,be:fr."
+        ),
+        "config.env_permissions_too_broad": "Permissions of {path} are too broad: {permissions}. Set chmod 600.",
+        "config.env_unclosed_quote": "Unclosed quote in {path}, line {line} (key {setting}).",
+        "config.env_unexpected_after_quote": (
+            "Unexpected characters after the closing quote in {path}, line {line} (key "
+            "{setting}). Only a comment starting with '#' is allowed."
+        ),
+        "config.int_invalid": "Invalid {setting} in {path}: '{value}' - expected an integer >= 0.",
+        "config.int_out_of_range": (
+            "Invalid {setting} in {path}: '{value}' - expected an integer from 0 to {max_value}."
+        ),
+        "config.no_notification_channel": (
+            "No notification channel configured: SMTP_MODE='disabled' turns off e-mail, and "
+            "Telegram is not configured (TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID). Configure either "
+            "e-mail (set SMTP_MODE to 'gmail', 'local587' or 'exim' and fill in the required "
+            "SMTP fields) or a complete Telegram setup - see README."
+        ),
+        "config.number_invalid": "Invalid {setting} in {path}: '{value}' is not a number.",
+        "config.number_negative": (
+            "Invalid {setting} in {path}: '{value}' - the value must not be negative."
+        ),
+        "config.number_not_positive": (
+            "Invalid {setting} in {path}: '{value}' - the value must be greater than zero."
+        ),
+        "config.run_mode_invalid": "Invalid RUN_MODE in {path}: '{value}'. Allowed values: cron, daemon.",
+        "config.smtp_fields_missing": (
+            "SMTP_MODE='{mode}' requires the following fields in {path}: {fields}. If you do not "
+            "want to use e-mail, set SMTP_MODE=disabled and configure a complete Telegram setup "
+            "(TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID) - see README."
+        ),
+        "config.smtp_mode_invalid": (
+            "Invalid SMTP_MODE: '{value}'. Allowed values: gmail, local587, exim, disabled."
+        ),
+        "config.store_ids_unknown_country": (
+            "Invalid STORE_IDS in {path}: '{value}' - unknown country '{country}'. Known "
+            "countries: {countries}."
+        ),
+        "config.telegram_incomplete": (
+            "Incomplete Telegram configuration: you need both TELEGRAM_BOT_TOKEN and "
+            "TELEGRAM_CHAT_ID (either both or neither). Currently only {setting} is set."
+        ),
+        "config.telegram_token_invalid": (
+            "Invalid TELEGRAM_BOT_TOKEN format (in {path} or in the environment variable): "
+            "expected <number>:<letters, digits, _ and ->, e.g. 123456789:AAH-abc_def. Check "
+            "spaces, quotes and comments on that line."
+        ),
+        "config.ui_language_invalid": "Invalid UI_LANGUAGE in {path}: '{value}'. Allowed values: {allowed}.",
+        "health.alert.email_subject": "IKEA Okazje: monitor is not working correctly",
+        "health.alert.message": (
+            "The IKEA monitor cannot check offers correctly.\n"
+            "Consecutive failed cycles: {failed_cycles}\n"
+            "Last successful check: {last_success}\n"
+            "Last error: {last_error}\n"
+            "Details in the logs: journalctl -u ikea-okazje (systemd) or the cron log file.\n"
+            "Further failed cycles will not send more notifications."
+        ),
+        "health.error.no_description": "no description",
+        "health.error.store": "store {store_id}: {error}",
+        "health.error.unknown": "unknown error",
+        "health.recovery.email_subject": "IKEA Okazje: monitor is working again",
+        "health.recovery.message": (
+            "The IKEA monitor is checking offers correctly again.\n"
+            "The last cycle finished without errors."
+        ),
+        "health.time.never": "never",
+        "health.time.unknown": "unknown time",
+        "notify.email.additional_info": "Info: {info}",
+        "notify.email.article_numbers": "Article number: {article_numbers}",
+        "notify.email.check_page": "Check the page:",
+        "notify.email.condition": "Condition: {condition} ({condition_desc})",
+        "notify.email.image": "Image: {image}",
+        "notify.email.intro": "New offers found for: {search_terms}",
+        "notify.email.item_link": "offer {offer_number} - {link}",
+        "notify.email.item_no_link": "offer {offer_number} - link not available",
+        "notify.email.items_count.one": "{n} item:",
+        "notify.email.items_count.other": "{n} items:",
+        "notify.email.offer_number": "Offer number: {offer_number}",
+        "notify.email.price": (
+            "Price: {price} {currency} (original price: {original_price} {currency}, discount: "
+            "{discount})"
+        ),
+        "notify.email.product": "Product: {title} - {description}",
+        "notify.email.reason_discount": "Reason for discount: {reason}",
+        "notify.email.reservation_hint": (
+            "Reservation: open the \"Circular hub online\" page, choose the right store and find "
+            "the offer by its offer number."
+        ),
+        "notify.email.reservation_link": "Reservation link: {link}",
+        "notify.email.store": "Store (storeId): {store_id} - {store_name}",
+        "notify.email.subject": "IKEA Okazje: new offer - {titles}",
+        "notify.telegram.banner": "<b>IKEA Okazje - new offer</b>",
+        "notify.telegram.continued": "(cont.)",
+        "notify.telegram.item_link": "offer {offer_number} - <a href=\"{link}\">Reserve</a>",
+        "notify.telegram.item_no_link": "offer {offer_number} - link not available",
+        "notify.telegram.items_count.one": "{n} new item:",
+        "notify.telegram.items_count.other": "{n} new items:",
+        "notify.telegram.meta_line": (
+            "{store_name} | {price} {currency} (was {original_price}, discount {discount}) | "
+            "condition: {condition}"
+        ),
+        "notify.value.na": "n/a",
+        "notify.value.none": "none",
+        "store.fallback_name": "Store {number}",
+    },
+    "pl": {
+        "access.outage.email_subject": "IKEA Okazje: brak dostępu (HTTP 403/429)",
+        "access.outage.message": (
+            "IKEA odrzuca zapytania monitora (HTTP 403/429).\n"
+            "Monitor nadal działa, ale aktualnie nie może pobrać ofert.\n"
+            "Kolejne identyczne błędy nie będą wysyłały następnych powiadomień."
+        ),
+        "access.recovery.email_subject": "IKEA Okazje: dostęp odzyskany",
+        "access.recovery.message": (
+            "Monitor IKEA ponownie może pobierać oferty.\n"
+            "Dostęp do danych został odzyskany."
+        ),
+        "catalog.backoff_active": "IKEA ograniczyła zapytania (backoff po HTTP 403/429)",
+        "check.cycle.error.api_request": "błąd zapytania do API: {error}",
+        "check.cycle.error.state_read": "plik stanu (odczyt): {error}",
+        "check.cycle.error.state_write": "plik stanu (zapis): {error}",
+        "check.cycle.error.unexpected": "nieoczekiwany błąd: {error_type}: {error}",
+        "check.hours.unrestricted": "bez ograniczeń",
+        "check.request.already_scheduled": (
+            "Sprawdzenie ofert jest już zaplanowane - wynik przyjdzie w osobnej wiadomości."
+        ),
+        "check.request.backoff_active": (
+            "IKEA ograniczyła zapytania ({code}) - trwa backoff, sprawdzenie będzie możliwe po "
+            "{until}."
+        ),
+        "check.request.started": "Sprawdzam oferty teraz, wynik przyjdzie w osobnej wiadomości.",
+        "check.request.too_soon": (
+            "Ostatnie sprawdzenie ofert zaczęło się mniej niż {minutes} min temu - /sprawdz "
+            "będzie możliwe po {until}."
+        ),
+        "check.skip_reason.no_search_terms": "brak słów kluczowych i numerów artykułów",
+        "check.skip_reason.no_stores": "brak aktywnych sklepów",
+        "check.summary.blocked": (
+            "Sprawdzenie nieudane: IKEA odrzuciła zapytania (HTTP {status_code}). Kolejna próba "
+            "po backoffie - szczegóły w /status."
+        ),
+        "check.summary.checked.few": (
+            "Sprawdzono: {n} dopasowania, nowych: {new_offers} (powiadomienia o nowych ofertach "
+            "idą osobno). Lista: /oferty"
+        ),
+        "check.summary.checked.many": (
+            "Sprawdzono: {n} dopasowań, nowych: {new_offers} (powiadomienia o nowych ofertach idą "
+            "osobno). Lista: /oferty"
+        ),
+        "check.summary.checked.one": (
+            "Sprawdzono: {n} dopasowanie, nowych: {new_offers} (powiadomienia o nowych ofertach "
+            "idą osobno). Lista: /oferty"
+        ),
+        "check.summary.error": "Błąd: {error}",
+        "check.summary.failed": "Sprawdzenie nieudane: {error}",
+        "check.summary.failed_stores": "Uwaga: nie udało się pobrać sklepów: {stores}.",
+        "check.summary.first_run": (
+            "Pierwsze sprawdzenie: obecne oferty zapisano jako znane, bez powiadomień."
+        ),
+        "check.summary.partial_delivery": "Część powiadomień nie została wysłana - szczegóły w logach.",
+        "check.summary.skipped": "Sprawdzenie pominięte: {reason}.",
+        "check.summary.unknown_error": "nieznany błąd",
+        "cmd.add.added": "Dodano '{term}'. Aktualna lista: {terms}",
+        "cmd.add.already_listed": "'{term}' już jest na liście.",
+        "cmd.add.missing_arg": "Podaj słowo do dodania, np. /dodaj stall",
+        "cmd.add_store.added": "Dodano sklep {name} ({store}) do monitoringu.",
+        "cmd.add_store.already_active": "{name} ({store}) już jest aktywny.",
+        "cmd.add_store.circular_offline": (
+            "Uwaga: przy sprawdzeniu {checked_at} IKEA nie miała w kraju {country} ofert \"Okazji "
+            "na okrągło\" online, więc monitor może nic nie znajdować."
+        ),
+        "cmd.add_store.circular_unknown_country": (
+            "Uwaga: kraj {country} jest spoza wbudowanej listy - nie wiadomo, czy IKEA sprzedaje "
+            "tam \"Okazje na okrągło\" online."
+        ),
+        "cmd.add_store.invalid_id": (
+            "Nieprawidłowy ID sklepu '{arg}' - podaj numer, np. /dodajsklep 1224, albo kraj i "
+            "numer, np. /dodajsklep de:324."
+        ),
+        "cmd.add_store.missing_arg": "Podaj ID sklepu, np. /dodajsklep 1224",
+        "cmd.add_store.unknown_country": "Nieznany kraj '{country}'. Kraje: {countries}.",
+        "cmd.add_store.unknown_id": "Nieznany ID sklepu '{arg}'.",
+        "cmd.add_store.unknown_id_in_country": (
+            "Nieznany ID sklepu '{arg}' w kraju {country_code}. Lista: /sklepy {country} [miasto]"
+        ),
+        "cmd.add_store.unverified": (
+            "Uwaga: nie udało się sprawdzić numeru na liście sklepów IKEA ({error}). Jeśli numer "
+            "jest błędny, następne sprawdzenie zgłosi błąd tego sklepu - usuniesz go przez "
+            "/usunsklep {store}."
+        ),
+        "cmd.common.none": "(brak)",
+        "cmd.common.unknown_error": "nieznany błąd",
+        "cmd.common.unknown_time": "nieznany czas",
+        "cmd.country_stores.example_placeholder": "{country}:&lt;numer&gt;",
+        "cmd.country_stores.fetch_failed": (
+            "Nie udało się pobrać listy sklepów IKEA ({country_code}): {error}. Spróbuj później "
+            "albo dodaj sklep po numerze: /dodajsklep {country}:&lt;numer&gt;."
+        ),
+        "cmd.country_stores.footer": "Dodaj: /dodajsklep {example}",
+        "cmd.country_stores.more": (
+            "... i jeszcze {count} - zawęź listę, np. /sklepy {country} &lt;miasto&gt;"
+        ),
+        "cmd.country_stores.no_match": "(brak pasujących sklepów)",
+        "cmd.country_stores.stale": "Uwaga: lista może być nieaktualna (nie udało się jej odświeżyć).",
+        "cmd.country_stores.title": "<b>Sklepy IKEA ({country_code}):</b>",
+        "cmd.country_stores.title_phrase": "<b>Sklepy IKEA ({country_code}), fraza '{phrase}':</b>",
+        "cmd.error": "Błąd przy obsłudze komendy: {error}",
+        "cmd.help.text": (
+            "<b>Komendy:</b>\n"
+            "/dodaj &lt;słowo&gt; - dodaj słowo kluczowe\n"
+            "/usun &lt;słowo&gt; - usuń słowo kluczowe\n"
+            "/numer &lt;nr&gt; - dodaj numer artykułu\n"
+            "/usunnumer &lt;nr&gt; - usuń numer artykułu\n"
+            "/sklepy [kraj] [miasto] - pokaż aktywne i dostępne sklepy, np. /sklepy de\n"
+            "/dodajsklep &lt;ID&gt; - dodaj sklep do monitoringu (z innego kraju: de:324)\n"
+            "/usunsklep &lt;ID&gt; - usuń sklep z monitoringu\n"
+            "/status - pokaż aktualny monitoring i stan sprawdzania\n"
+            "/oferty - dopasowania z ostatniego sprawdzenia\n"
+            "/sprawdz - sprawdź oferty teraz (najczęściej co {minutes} min)\n"
+            "/pomoc - ta lista\n"
+            "Działają też angielskie nazwy komend (/add, /stores, ...)."
+        ),
+        "cmd.number.added": "Dodano numer '{number}'. Aktualna lista: {numbers}",
+        "cmd.number.already_listed": "Numer '{number}' już jest na liście.",
+        "cmd.number.missing_arg": "Podaj numer artykułu, np. /numer 90557419",
+        "cmd.number.no_digits": "'{number}' nie zawiera żadnej cyfry - podaj poprawny numer artykułu.",
+        "cmd.offers.group_items": "Sztuk: {count} - {links}",
+        "cmd.offers.group_items_more": "Sztuk: {count} - {links} i jeszcze {more}",
+        "cmd.offers.header": "<b>Dopasowania z ostatniego sprawdzenia</b> ({time})",
+        "cmd.offers.incomplete_stores": "Uwaga: brak danych ze sklepów: {stores} - ich ofert może tu brakować.",
+        "cmd.offers.item_no_number": "oferta bez numeru",
+        "cmd.offers.item_number": "oferta {number}",
+        "cmd.offers.list_note": "Lista wg słów kluczowych i numerów z chwili tego sprawdzenia.",
+        "cmd.offers.more_products.few": "... i jeszcze {n} produkty",
+        "cmd.offers.more_products.many": "... i jeszcze {n} produktów",
+        "cmd.offers.more_products.one": "... i jeszcze {n} produkt",
+        "cmd.offers.no_data": "Brak danych - jeszcze nie było sprawdzenia ofert.",
+        "cmd.offers.no_matches": "Brak dopasowań w tym sprawdzeniu.",
+        "cmd.offers.read_error": (
+            "Nie udało się odczytać zapisanych dopasowań - plik zostanie nadpisany przy "
+            "następnym sprawdzeniu ofert."
+        ),
+        "cmd.offers.reserve": "Rezerwuj",
+        "cmd.offers.summary": "Ofert: {offers}, produktów: {products}.",
+        "cmd.remove.missing_arg": "Podaj słowo do usunięcia, np. /usun stall",
+        "cmd.remove.not_listed": "'{term}' nie było na liście.",
+        "cmd.remove.removed": "Usunięto '{term}'. Aktualna lista: {terms}",
+        "cmd.remove_number.missing_arg": "Podaj numer artykułu do usunięcia, np. /usunnumer 90557419",
+        "cmd.remove_number.not_listed": "Numeru '{number}' nie było na liście.",
+        "cmd.remove_number.removed": "Usunięto numer '{number}'. Aktualna lista: {numbers}",
+        "cmd.remove_store.missing_arg": "Podaj ID sklepu do usunięcia, np. /usunsklep 294",
+        "cmd.remove_store.none_left": (
+            "Uwaga: nie masz już żadnych aktywnych sklepów - monitoring nie pobierze żadnych "
+            "ofert, dopóki nie dodasz przynajmniej jednego (/dodajsklep &lt;ID&gt;)."
+        ),
+        "cmd.remove_store.not_active": "Sklep '{store}' nie jest aktywny.",
+        "cmd.remove_store.removed": "Usunięto sklep {name} ({store}) z monitoringu.",
+        "cmd.status.alert_active": "Alert o awarii monitora aktywny. Ostatni błąd: {error}",
+        "cmd.status.article_numbers": "Numery artykułu: {numbers}",
+        "cmd.status.backoff": "Backoff po blokadzie IKEA ({code}): sprawdzanie wstrzymane do {time}",
+        "cmd.status.check_hours": "Okno sprawdzania (CHECK_HOURS): {hours} - {state}",
+        "cmd.status.check_hours_closed": "teraz zamknięte, otwarcie {opening}",
+        "cmd.status.check_hours_open": "teraz otwarte",
+        "cmd.status.check_hours_unlimited": "Okno sprawdzania (CHECK_HOURS): bez ograniczeń",
+        "cmd.status.exclude": "Czarna lista: {terms}",
+        "cmd.status.header": "<b>Aktualny monitoring:</b>",
+        "cmd.status.keywords": "Słowa kluczowe: {terms}",
+        "cmd.status.last_success": "Ostatnie udane sprawdzenie: {time}",
+        "cmd.status.last_success_never": "Ostatnie udane sprawdzenie: jeszcze nie było",
+        "cmd.status.match_mode": "Dopasowanie słów: {mode}",
+        "cmd.status.match_mode_substring": "fragment tekstu",
+        "cmd.status.match_mode_whole_words": "całe słowa (MATCH_WHOLE_WORDS)",
+        "cmd.status.matches": "Dopasowania w ostatnim sprawdzeniu ({time}): {count} - lista: /oferty",
+        "cmd.status.matches_no_data": "Dopasowania w ostatnim sprawdzeniu: brak danych",
+        "cmd.status.matches_unreadable": "Dopasowania w ostatnim sprawdzeniu: brak danych (plik nieczytelny)",
+        "cmd.status.max_price": "Maks. cena: {price}",
+        "cmd.status.max_price_currency": "Maks. cena {currency}: {limit}",
+        "cmd.status.max_price_other_currencies": "Maks. cena (pozostałe waluty): {price}",
+        "cmd.status.min_discount": "Min. rabat: {percent}%",
+        "cmd.status.no_error_description": "brak opisu",
+        "cmd.status.run_mode": "Tryb pracy: {mode}",
+        "cmd.status.stores_header": "Aktywne sklepy:",
+        "cmd.stores.active_header": "<b>Aktywne sklepy:</b>",
+        "cmd.stores.all_header": "<b>Wszystkie dostępne sklepy:</b>",
+        "cmd.stores.country_list": "<b>Sklepy ({country_code}):</b> lista z ikea.com - /sklepy {country}",
+        "cmd.stores.full_list": "Pełna lista z ikea.com (także nowe sklepy): /sklepy {country}",
+        "cmd.stores.none_active": "(brak - monitoring nie pobierze żadnych ofert)",
+        "cmd.stores.other_countries_hint": (
+            "Sklepy w innym kraju: /sklepy &lt;kraj&gt; [miasto], np. /sklepy de albo /sklepy de "
+            "berlin. Kraje: {countries}."
+        ),
+        "cmd.stores.usage": (
+            "Użyj /dodajsklep &lt;ID&gt;, np. /dodajsklep {example}, żeby dodać sklep, albo "
+            "/usunsklep &lt;ID&gt;, żeby go usunąć. Sklep z innego kraju: /dodajsklep de:324."
+        ),
+        "cmd.unknown": "Nieznana komenda: {command}",
+        "config.check_hours_invalid": (
+            "Nieprawidłowe CHECK_HOURS w {path}: '{value}' - oczekiwany format H-H z pełnymi "
+            "godzinami od 0 do 24 i różnym początkiem i końcem, np. 8-22 albo 22-6."
+        ),
+        "config.country_invalid": (
+            "Nieprawidłowe COUNTRY w {path}: '{value}'. Oczekiwany dwuliterowy kod kraju IKEA: "
+            "{countries} (inny kraj dodasz przez COUNTRY_LANGUAGES, np. COUNTRY_LANGUAGES=xx:en)."
+        ),
+        "config.country_languages_invalid": (
+            "Nieprawidłowe COUNTRY_LANGUAGES w {path}: '{value}'. Oczekiwany format kraj:język "
+            "po przecinku, np. ch:fr,be:fr."
+        ),
+        "config.env_permissions_too_broad": (
+            "Zbyt szerokie uprawnienia pliku {path}: {permissions}. Ustaw chmod 600."
+        ),
+        "config.env_unclosed_quote": "Niezamknięty cudzysłów w {path}, linia {line} (klucz {setting}).",
+        "config.env_unexpected_after_quote": (
+            "Nieoczekiwane znaki po cudzysłowie zamykającym w {path}, linia {line} (klucz "
+            "{setting}). Dozwolony jest tylko komentarz zaczynający się od '#'."
+        ),
+        "config.int_invalid": (
+            "Nieprawidłowe {setting} w {path}: '{value}' - oczekiwana liczba całkowita >= 0."
+        ),
+        "config.int_out_of_range": (
+            "Nieprawidłowe {setting} w {path}: '{value}' - oczekiwana liczba całkowita od 0 do "
+            "{max_value}."
+        ),
+        "config.no_notification_channel": (
+            "Brak skonfigurowanego kanału powiadomień: SMTP_MODE='disabled' wyłącza wysyłkę "
+            "e-mail, a Telegram nie jest skonfigurowany (TELEGRAM_BOT_TOKEN/TELEGRAM_CHAT_ID). "
+            "Skonfiguruj albo e-mail (ustaw SMTP_MODE na 'gmail', 'local587' albo 'exim' i "
+            "wypełnij wymagane pola SMTP), albo kompletny Telegram - patrz README."
+        ),
+        "config.number_invalid": "Nieprawidłowe {setting} w {path}: '{value}' nie jest liczbą.",
+        "config.number_negative": (
+            "Nieprawidłowe {setting} w {path}: '{value}' - wartość nie może być ujemna."
+        ),
+        "config.number_not_positive": (
+            "Nieprawidłowe {setting} w {path}: '{value}' - wartość musi być większa od zera."
+        ),
+        "config.run_mode_invalid": (
+            "Nieprawidłowe RUN_MODE w {path}: '{value}'. Dozwolone wartości: cron, daemon."
+        ),
+        "config.smtp_fields_missing": (
+            "SMTP_MODE='{mode}' wymaga uzupełnienia w {path} następujących pól: {fields}. Jeśli "
+            "nie chcesz używać e-maila, ustaw SMTP_MODE=disabled i skonfiguruj kompletny "
+            "Telegram (TELEGRAM_BOT_TOKEN i TELEGRAM_CHAT_ID) - patrz README."
+        ),
+        "config.smtp_mode_invalid": (
+            "Nieprawidłowe SMTP_MODE: '{value}'. Dozwolone wartości: gmail, local587, exim, "
+            "disabled."
+        ),
+        "config.store_ids_unknown_country": (
+            "Nieprawidłowe STORE_IDS w {path}: '{value}' - nieznany kraj '{country}'. Znane "
+            "kraje: {countries}."
+        ),
+        "config.telegram_incomplete": (
+            "Niepełna konfiguracja Telegrama: potrzebujesz jednocześnie TELEGRAM_BOT_TOKEN i "
+            "TELEGRAM_CHAT_ID (albo obu, albo żadnego z nich). Aktualnie ustawiony jest tylko "
+            "{setting}."
+        ),
+        "config.telegram_token_invalid": (
+            "Nieprawidłowy format TELEGRAM_BOT_TOKEN (w {path} albo w zmiennej środowiskowej): "
+            "oczekiwany <liczba>:<litery, cyfry, _ i ->, np. 123456789:AAH-abc_def. Sprawdź "
+            "spacje, cudzysłowy i komentarz w tej linii."
+        ),
+        "config.ui_language_invalid": (
+            "Nieprawidłowe UI_LANGUAGE w {path}: '{value}'. Dozwolone wartości: {allowed}."
+        ),
+        "health.alert.email_subject": "IKEA Okazje: monitor nie działa poprawnie",
+        "health.alert.message": (
+            "Monitor IKEA nie może poprawnie sprawdzić ofert.\n"
+            "Kolejne nieudane cykle: {failed_cycles}\n"
+            "Ostatnie udane sprawdzenie: {last_success}\n"
+            "Ostatni błąd: {last_error}\n"
+            "Szczegóły w logach: journalctl -u ikea-okazje (systemd) albo plik logu z crona.\n"
+            "Kolejne nieudane cykle nie będą wysyłały następnych powiadomień."
+        ),
+        "health.error.no_description": "brak opisu",
+        "health.error.store": "sklep {store_id}: {error}",
+        "health.error.unknown": "nieznany błąd",
+        "health.recovery.email_subject": "IKEA Okazje: monitor znów działa",
+        "health.recovery.message": (
+            "Monitor IKEA znów poprawnie sprawdza oferty.\n"
+            "Ostatni cykl zakończył się bez błędów."
+        ),
+        "health.time.never": "nigdy",
+        "health.time.unknown": "nieznany czas",
+        "notify.email.additional_info": "Info: {info}",
+        "notify.email.article_numbers": "Numer artykułu: {article_numbers}",
+        "notify.email.check_page": "Sprawdź stronę:",
+        "notify.email.condition": "Stan: {condition} ({condition_desc})",
+        "notify.email.image": "Zdjęcie: {image}",
+        "notify.email.intro": "Znaleziono nowe oferty dla: {search_terms}",
+        "notify.email.item_link": "oferta {offer_number} — {link}",
+        "notify.email.item_no_link": "oferta {offer_number} — link niedostępny",
+        "notify.email.items_count.few": "{n} sztuki:",
+        "notify.email.items_count.many": "{n} sztuk:",
+        "notify.email.items_count.one": "{n} sztuka:",
+        "notify.email.offer_number": "Numer oferty: {offer_number}",
+        "notify.email.price": (
+            "Cena: {price} {currency} (cena wyjściowa: {original_price} {currency}, rabat: "
+            "{discount})"
+        ),
+        "notify.email.product": "Produkt: {title} - {description}",
+        "notify.email.reason_discount": "Powód przeceny: {reason}",
+        "notify.email.reservation_hint": (
+            "Rezerwacja: otwórz stronę \"Okazje na Okrągło online\", wybierz właściwy sklep i "
+            "znajdź ofertę po numerze oferty."
+        ),
+        "notify.email.reservation_link": "Link do rezerwacji: {link}",
+        "notify.email.store": "Sklep (storeId): {store_id} - {store_name}",
+        "notify.email.subject": "IKEA Okazje: nowa oferta - {titles}",
+        "notify.telegram.banner": "<b>IKEA Okazje - nowa oferta</b>",
+        "notify.telegram.continued": "(cd.)",
+        "notify.telegram.item_link": "oferta {offer_number} — <a href=\"{link}\">Rezerwuj</a>",
+        "notify.telegram.item_no_link": "oferta {offer_number} — link niedostępny",
+        "notify.telegram.items_count.few": "{n} nowe sztuki:",
+        "notify.telegram.items_count.many": "{n} nowych sztuk:",
+        "notify.telegram.items_count.one": "{n} nowa sztuka:",
+        "notify.telegram.meta_line": (
+            "{store_name} | {price} {currency} (z {original_price}, rabat {discount}) | stan: "
+            "{condition}"
+        ),
+        "notify.value.na": "n/d",
+        "notify.value.none": "brak",
+        "store.fallback_name": "Sklep {number}",
+    },
+}
 
 
 if __name__ == "__main__":
