@@ -137,13 +137,70 @@ Tak samo dodasz polski sklep spoza wbudowanej listy, np. `/dodajsklep 1322`
 (Białystok): skrypt sprawdzi go na liście z ikea.com.
 `/sklepy warszawa` bez kodu kraju szuka w kraju `COUNTRY`.
 
-Wbudowane kraje i języki: `at` (de), `au` (en), `be` (nl), `ca` (en),
-`ch` (de), `cz` (cs), `de` (de), `dk` (da), `ee` (et), `es` (es), `fi`
-(fi), `fr` (fr), `gb` (en), `hr` (hr), `hu` (hu), `ie` (en), `it` (it),
-`jp` (ja), `kr` (ko), `lt` (lt), `lv` (lv), `nl` (nl), `no` (no), `pl`
-(pl), `pt` (pt), `ro` (ro), `rs` (sr), `se` (sv), `si` (sl), `sk` (sk),
-`us` (en). To kraje, w których IKEA ma stronę `ikea.com/<kraj>/<język>/`;
-nie w każdym z nich działa sprzedaż "Okazji na okrągło" online.
+### Kraje z ofertami online
+
+Sprawdzone na żywo 18 grudnia 2026: dla każdego kraju lista sklepów
+z ikea.com, oferty pierwszego sklepu z ofertami w obu endpointach IKEA
+(`offers/public` i `grouped/search`) oraz postać linków do ofert.
+Pierwszy język jest domyślny. Języki z dopiskiem „też” też działają,
+włączysz je przez `COUNTRY_LANGUAGES` (patrz niżej).
+
+| Kraj | Kod | Język strony |
+|---|---|---|
+| Australia | `au` | en |
+| Austria | `at` | de |
+| Belgia | `be` | nl, też fr |
+| Chorwacja | `hr` | hr |
+| Czechy | `cz` | cs |
+| Dania | `dk` | da |
+| Finlandia | `fi` | fi (sv działa, ale bez linków do ofert) |
+| Francja | `fr` | fr |
+| Hiszpania | `es` | es, też ca |
+| Holandia | `nl` | nl |
+| Indie | `in` | en |
+| Irlandia | `ie` | en |
+| Japonia | `jp` | ja |
+| Kanada | `ca` | en, też fr |
+| Korea Płd. | `kr` | ko |
+| Niemcy | `de` | de |
+| Norwegia | `no` | no |
+| Nowa Zelandia | `nz` | en |
+| Polska | `pl` | pl |
+| Portugalia | `pt` | pt |
+| Rumunia | `ro` | ro |
+| Serbia | `rs` | sr |
+| Słowacja | `sk` | sk |
+| Słowenia | `si` | sl |
+| Stany Zjednoczone | `us` | en |
+| Szwajcaria | `ch` | de, też fr, it |
+| Szwecja | `se` | sv |
+| Węgry | `hu` | hu |
+| Wielka Brytania | `gb` | en |
+| Włochy | `it` | it |
+
+W Stanach Zjednoczonych sprawdzony sklep (Arcadia) miał tylko jedną
+ofertę. Sprzedaż online obejmuje tam pewnie tylko część sklepów.
+
+**Bez ofert online w dniu sprawdzenia:** Estonia (`ee`, et), Łotwa
+(`lv`, lv) i Litwa (`lt`, lt). Każdy z tych krajów ma jeden sklep
+i skrypt je zna, ale IKEA nie miała tam ofert online. `/dodajsklep`
+doda taki sklep z ostrzeżeniem. Tak samo ostrzega przy kraju dodanym
+przez `COUNTRY_LANGUAGES`.
+
+**Inne rynki.** IKEA ma listę sklepów na ikea.com, ale bez ofert online,
+w Ukrainie, Meksyku, Chile, Kolumbii, krajach Zatoki Perskiej, Egipcie,
+Jordanii, Maroku, Izraelu, Singapurze, Malezji, Tajlandii i na
+Filipinach. Tych krajów nie ma na wbudowanej liście. Rynki z własną
+domeną (np. Grecja, Turcja, Bułgaria, Chiny, Luksemburg) nie działają
+z tym skryptem.
+
+Strona "Okazji na okrągło" ma w różnych krajach różne adresy, np.
+`ikea.com/de/de/second-hand/buy-from-ikea/`,
+`ikea.com/ch/de/circular/second-hand/buy-from-ikea/`,
+`ikea.com/nl/nl/circular/second-hand/` czy w Indiach strona kampanii.
+Skrypt zna adres każdego kraju z listy (stała `SECOND_HAND_PAGE_PATHS`).
+
+### Szczegóły
 
 **Jak to działa.** Do API ofert idzie sam numer sklepu i język jego
 kraju (`languageCode` i nagłówek `accept-language`), więc nazwy i opisy
@@ -177,7 +234,8 @@ najwyżej 300. `MIN_DISCOUNT_PERCENT` jest w procentach, więc działa tak
 samo we wszystkich walutach. `/status` pokazuje wszystkie limity.
 
 **Link do rezerwacji** buduje się sam, także za granicą. Adres oferty to
-`https://www.ikea.com/<kraj>/<język>/second-hand/buy-from-ikea/#/<sklep>/<numer oferty>`.
+`https://www.ikea.com/<kraj>/<język>/<strona second-hand>#/<sklep>/<numer oferty>`,
+gdzie `<strona second-hand>` zależy od kraju (patrz wyżej).
 Dla polskich sklepów z wbudowanej listy fragment `<sklep>` jest w kodzie.
 Dla pozostałych (zagraniczne i nowe polskie, np. Białystok) skrypt pyta
 raz drugi endpoint IKEA (`offers/public`), który podaje przy ofertach
@@ -203,11 +261,13 @@ już `~/.ikea_okazje_dynamic.json`, więc nie zmieniaj go później.
 
 **Inny język strony.** W krajach z kilkoma językami (np. Szwajcaria,
 Belgia, Kanada) domyślny jest pierwszy z listy wyżej. Zmienisz go przez
-`COUNTRY_LANGUAGES=ch:fr,be:fr`. To samo pole dodaje kraj spoza listy,
+`COUNTRY_LANGUAGES=ch:fr,be:fr` (albo `es:ca` dla katalońskiej strony
+Hiszpanii). To samo pole dodaje kraj spoza listy,
 np. `COUNTRY_LANGUAGES=xx:en`.
 
-**Sprawdzone na żywo** dla Polski i Niemiec: lista sklepów z ikea.com,
-oferty z `grouped/search` w języku kraju i linki z `offers/public`. Jeśli
+**Sprawdzone na żywo** 18 grudnia 2026 dla wszystkich krajów z tabeli
+wyżej: lista sklepów z ikea.com, oferty z `grouped/search` w języku kraju
+i linki z `offers/public`. Jeśli
 sklep z innego kraju zwraca błąd albo zero ofert mimo ofert na stronie,
 zgłoś issue z wpisem z logu i plikiem `~/.ikea_okazje_last_raw.json`.
 
@@ -223,6 +283,11 @@ i sprawdź, czy startuje bez błędu. Co się zmieniło:
   `~/.ikea_okazje_stores.json` (po `/sklepy <kraj>`) i
   `~/.ikea_okazje_store_slugs.json` (linki do rezerwacji sklepów spoza
   wbudowanej listy).
+- **Poprawione linki do rezerwacji w krajach z innym adresem strony
+  second-hand** (m.in. Holandia, Norwegia, Czechy, Szwajcaria, Hiszpania,
+  Szwecja, Kanada, USA), nowe kraje `in` i `nz` oraz ostrzeżenie
+  w `/dodajsklep` dla krajów bez ofert online - patrz "Kraje z ofertami
+  online".
 
 - **Ostrzejsza walidacja `.env`.** Wartości, które starsza wersja cicho
   ignorowała albo zamieniała na domyślne, kończą start błędem z nazwą pola

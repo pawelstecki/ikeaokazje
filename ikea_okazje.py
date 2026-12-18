@@ -230,10 +230,38 @@ DEFAULT_COUNTRY = "pl"
 IKEA_MARKET_LANGUAGES = {
     "at": "de", "au": "en", "be": "nl", "ca": "en", "ch": "de", "cz": "cs",
     "de": "de", "dk": "da", "ee": "et", "es": "es", "fi": "fi", "fr": "fr",
-    "gb": "en", "hr": "hr", "hu": "hu", "ie": "en", "it": "it", "jp": "ja",
-    "kr": "ko", "lt": "lt", "lv": "lv", "nl": "nl", "no": "no", "pl": "pl",
-    "pt": "pt", "ro": "ro", "rs": "sr", "se": "sv", "si": "sl", "sk": "sk",
-    "us": "en",
+    "gb": "en", "hr": "hr", "hu": "hu", "ie": "en", "in": "en", "it": "it",
+    "jp": "ja", "kr": "ko", "lt": "lt", "lv": "lv", "nl": "nl", "no": "no",
+    "nz": "en", "pl": "pl", "pt": "pt", "ro": "ro", "rs": "sr", "se": "sv",
+    "si": "sl", "sk": "sk", "us": "en",
+}
+# Kraje, w ktorych IKEA miala oferty "Okazji na okraglo" online przy
+# sprawdzeniu CIRCULAR_ONLINE_CHECKED_AT (lista sklepow, offers/public
+# i grouped/search). Ee, lt i lv maja liste sklepow, ale wtedy zero ofert.
+# Kraj spoza zbioru /dodajsklep dodaje z ostrzezeniem.
+CIRCULAR_ONLINE_CHECKED_AT = "2026-12-18"
+CIRCULAR_ONLINE_COUNTRIES = frozenset({
+    "at", "au", "be", "ca", "ch", "cz", "de", "dk", "es", "fi", "fr", "gb",
+    "hr", "hu", "ie", "in", "it", "jp", "kr", "nl", "no", "nz", "pl", "pt",
+    "ro", "rs", "se", "si", "sk", "us",
+})
+# Sciezka strony "Okazje na okraglo" po ikea.com/<kraj>/<jezyk>/, gdy inna
+# niz DEFAULT_SECOND_HAND_PAGE_PATH (z linkow w offers/public, sprawdzone
+# CIRCULAR_ONLINE_CHECKED_AT). Klucz "<kraj>/<jezyk>" ma pierwszenstwo
+# przed samym krajem (Hiszpania: es/es i es/ca maja rozne sciezki).
+DEFAULT_SECOND_HAND_PAGE_PATH = "second-hand/buy-from-ikea/"
+SECOND_HAND_PAGE_PATHS = {
+    "ch": "circular/second-hand/buy-from-ikea/",
+    "es": "circular/second-hand/buy-from-ikea/",
+    "se": "circular/second-hand/buy-from-ikea/",
+    "es/ca": "circular/second-hand/",
+    "ca": "circular/second-hand/", "cz": "circular/second-hand/",
+    "hr": "circular/second-hand/", "hu": "circular/second-hand/",
+    "jp": "circular/second-hand/", "kr": "circular/second-hand/",
+    "nl": "circular/second-hand/", "no": "circular/second-hand/",
+    "nz": "circular/second-hand/", "ro": "circular/second-hand/",
+    "sk": "circular/second-hand/", "us": "circular/second-hand/",
+    "in": "campaigns/circular-hub-store-pub85cf9260",
 }
 # Wbudowane listy sklepow (bez zapytania do IKEA) - na razie tylko Polska.
 BUILTIN_STORES = {"pl": KNOWN_STORES}
@@ -249,7 +277,7 @@ STORE_CATALOG_URL = (
 STORE_CATALOG_MAX_AGE_SECONDS = 7 * 24 * 3600
 
 # Drugi endpoint ofert IKEA: zwraca przy ofercie gotowy link
-# (.../second-hand/buy-from-ikea/#/<slug sklepu>/<numer oferty>), ale ma
+# (.../<strona second-hand>#/<slug sklepu>/<numer oferty>), ale ma
 # inne pola niz API_URL. Uzywamy go tylko, zeby raz poznac slug sklepu,
 # ktorego nie ma w STORE_URL_SLUGS ani w KNOWN_STORES - jedno zapytanie na
 # sklep, zapamietane w STORE_SLUGS_FILE.
@@ -259,7 +287,11 @@ OFFERS_PUBLIC_URL = (
 # Sklep bez ofert (albo bez linku w odpowiedzi) sprawdzamy ponownie
 # najwczesniej po dobie.
 STORE_SLUG_RETRY_SECONDS = 24 * 3600
-STORE_SLUG_FROM_URL_PATTERN = re.compile(r"/second-hand/buy-from-ikea/#/([^/?#]+)/")
+# Sciezka strony rozni sie miedzy krajami (patrz SECOND_HAND_PAGE_PATHS),
+# wiec slug bierzemy z fragmentu "#/<slug>/" dowolnej strony ikea.com/<kraj>/<jezyk>/.
+STORE_SLUG_FROM_URL_PATTERN = re.compile(
+    r"^https://www\.ikea\.com/[a-z]{2}/[a-z]{2}/[^?#]*#/([^/?#]+)/"
+)
 # ------------------------------------------------------------------------
 
 
@@ -847,10 +879,22 @@ def ikea_site_path(country) -> str:
     return f"{country}/{market_language(country) or 'en'}"
 
 
+def second_hand_page_path(country) -> str:
+    """Sciezka strony second-hand po ikea.com/<kraj>/<jezyk>/ (patrz
+    SECOND_HAND_PAGE_PATHS); para kraj/jezyk ma pierwszenstwo przed krajem."""
+    country = str(country).lower()
+    site = ikea_site_path(country)
+    return (
+        SECOND_HAND_PAGE_PATHS.get(site)
+        or SECOND_HAND_PAGE_PATHS.get(country)
+        or DEFAULT_SECOND_HAND_PAGE_PATH
+    )
+
+
 def second_hand_page_url(country=None) -> str:
     """Strona "Okazje na okraglo" (second-hand) danego kraju."""
-    path = ikea_site_path(country or COUNTRY)
-    return f"https://www.ikea.com/{path}/second-hand/buy-from-ikea/"
+    country = country or COUNTRY
+    return f"https://www.ikea.com/{ikea_site_path(country)}/{second_hand_page_path(country)}"
 
 
 def accept_language_header(country) -> str:
@@ -1790,7 +1834,7 @@ def resolve_store_slug(store_id, country=None) -> str | None:
 
 
 def build_offer_reservation_link(store_id, offer_number, country=None) -> str | None:
-    """Link do oferty: .../second-hand/buy-from-ikea/#/<slug>/<offerNumber>.
+    """Link do oferty: <second_hand_page_url()>#/<slug>/<offerNumber>.
     "+" (separator spacji w slugu) zostaje niezakodowany, polskie znaki sa
     kodowane. Bez offer_number lub sluga -> None (zamiast mylacego linku).
     store_id to numer sklepu z API, country - jego kraj (domyslnie COUNTRY)."""
@@ -3218,7 +3262,8 @@ def handle_add_store_command(arg: str) -> str:
     """/dodajsklep <numer> albo <kraj>:<numer>. Sklep z wbudowanej listy
     (Polska) jest sprawdzany bez zapytania do IKEA; inny - z lista z
     ikea.com. Gdy listy nie da sie pobrac: w kraju z wbudowana lista sklep
-    jest odrzucany, w innym - dodawany z ostrzezeniem."""
+    jest odrzucany, w innym - dodawany z ostrzezeniem. Sklep z kraju bez
+    ofert online (circular_online_warning()) tez dostaje ostrzezenie."""
     safe_arg = escape_html(arg)
     ref = parse_store_ref(arg)
     if ref is None:
@@ -3261,9 +3306,28 @@ def handle_add_store_command(arg: str) -> str:
     DYNAMIC_STATE["store_ids"] = STORE_IDS
     save_dynamic_state(DYNAMIC_STATE)
     reply = f"Dodano sklep {escape_html(store_display_name(key))} ({safe_key}) do monitoringu."
-    if warning:
-        reply += "\n\n" + warning
+    for note in (warning, circular_online_warning(country)):
+        if note:
+            reply += "\n\n" + note
     return reply
+
+
+def circular_online_warning(country) -> "str | None":
+    """Ostrzezenie dla kraju spoza CIRCULAR_ONLINE_COUNTRIES (sklep i tak
+    jest dodawany - IKEA moze w kazdej chwili uruchomic sprzedaz online)."""
+    if country in CIRCULAR_ONLINE_COUNTRIES:
+        return None
+    safe_country = escape_html(country.upper())
+    if country in IKEA_MARKET_LANGUAGES:
+        return (
+            f"Uwaga: przy sprawdzeniu {CIRCULAR_ONLINE_CHECKED_AT} IKEA nie miala "
+            f"w kraju {safe_country} ofert \"Okazji na okraglo\" online, wiec monitor "
+            "moze nic nie znajdowac."
+        )
+    return (
+        f"Uwaga: kraj {safe_country} jest spoza wbudowanej listy - nie wiadomo, "
+        "czy IKEA sprzedaje tam \"Okazje na okraglo\" online."
+    )
 
 
 def format_help_message() -> str:

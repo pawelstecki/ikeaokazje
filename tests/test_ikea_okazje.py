@@ -8015,6 +8015,51 @@ class TestStoreRefs(_CountryTestCase):
             self.assertEqual(ik.ikea_site_path("ch"), "ch/fr")
             self.assertEqual(ik.accept_language_header("ch"), "fr-CH,fr;q=0.8")
 
+    def test_second_hand_page_url_differs_between_countries(self):
+        # Sciezki z linkow offers/public (sprawdzone na zywo 2026-12-18).
+        expected = {
+            "pl": "https://www.ikea.com/pl/pl/second-hand/buy-from-ikea/",
+            "ch": "https://www.ikea.com/ch/de/circular/second-hand/buy-from-ikea/",
+            "es": "https://www.ikea.com/es/es/circular/second-hand/buy-from-ikea/",
+            "nl": "https://www.ikea.com/nl/nl/circular/second-hand/",
+            "us": "https://www.ikea.com/us/en/circular/second-hand/",
+            "in": "https://www.ikea.com/in/en/campaigns/circular-hub-store-pub85cf9260",
+        }
+        for country, url in expected.items():
+            with self.subTest(country=country):
+                self.assertEqual(ik.second_hand_page_url(country), url)
+        # Para kraj/jezyk ma pierwszenstwo przed krajem, inny jezyk bez
+        # wlasnego wpisu dziedziczy sciezke kraju.
+        with mock.patch.object(ik, "COUNTRY_LANGUAGES", {"es": "ca", "ch": "fr"}):
+            self.assertEqual(
+                ik.second_hand_page_url("es"), "https://www.ikea.com/es/ca/circular/second-hand/"
+            )
+            self.assertEqual(
+                ik.second_hand_page_url("ch"),
+                "https://www.ikea.com/ch/fr/circular/second-hand/buy-from-ikea/",
+            )
+        with mock.patch.object(ik, "COUNTRY_LANGUAGES", {"xx": "en"}):
+            self.assertEqual(
+                ik.second_hand_page_url("xx"), "https://www.ikea.com/xx/en/second-hand/buy-from-ikea/"
+            )
+
+    def test_reservation_link_uses_country_page_path(self):
+        with mock.patch.object(ik, "STORE_URL_SLUGS", {"nl:415": "amersfoort"}):
+            self.assertEqual(
+                ik.build_offer_reservation_link("415", "888560230", "nl"),
+                "https://www.ikea.com/nl/nl/circular/second-hand/#/amersfoort/888560230",
+            )
+
+    def test_country_tables_are_consistent(self):
+        self.assertLessEqual(set(ik.CIRCULAR_ONLINE_COUNTRIES), set(ik.IKEA_MARKET_LANGUAGES))
+        for key, path in ik.SECOND_HAND_PAGE_PATHS.items():
+            with self.subTest(key=key):
+                self.assertIn(key.split("/")[0], ik.CIRCULAR_ONLINE_COUNTRIES)
+                self.assertFalse(path.startswith("/"))
+        for country in ("ee", "lt", "lv"):
+            self.assertIn(country, ik.IKEA_MARKET_LANGUAGES)
+            self.assertNotIn(country, ik.CIRCULAR_ONLINE_COUNTRIES)
+
     def test_country_for_api_store_id(self):
         self.assertEqual(ik.country_for_api_store_id("324"), "de")
         self.assertEqual(ik.country_for_api_store_id(294), "pl")
@@ -8329,9 +8374,26 @@ class TestForeignStoreCommands(_StoreCommandsCase):
         self.assertEqual(ik.STORE_IDS, ["294", "de:324"])
         self.assertIn("Berlin-Lichtenberg (DE)", reply)
         self.save.assert_called_once()
+        self.assertNotIn("Uwaga", reply)
         reply = ik.handle_command("/dodajsklep", "de 324")
         self.assertIn("juz jest aktywny", reply)
         self.assertEqual(ik.STORE_IDS, ["294", "de:324"])
+
+    def test_store_in_country_without_online_offers_added_with_warning(self):
+        self.set_catalog("ee", {"648": "IKEA Tallinn"})
+        reply = ik.handle_command("/dodajsklep", "ee:648")
+        self.assertEqual(ik.STORE_IDS, ["294", "ee:648"])
+        self.assertIn("Dodano sklep", reply)
+        self.assertIn("Uwaga", reply)
+        self.assertIn(f"sprawdzeniu {ik.CIRCULAR_ONLINE_CHECKED_AT}", reply)
+        self.assertIn("w kraju EE", reply)
+
+    def test_store_in_country_outside_builtin_list_added_with_warning(self):
+        self.set_catalog("xx", {"1": "IKEA Gdzies"})
+        with mock.patch.object(ik, "COUNTRY_LANGUAGES", {"xx": "en"}):
+            reply = ik.handle_command("/dodajsklep", "xx:1")
+        self.assertEqual(ik.STORE_IDS, ["294", "xx:1"])
+        self.assertIn("kraj XX jest spoza wbudowanej listy", reply)
 
     def test_unknown_foreign_store_rejected(self):
         self.set_catalog("de", {"324": "IKEA Berlin-Lichtenberg"})
@@ -8448,6 +8510,25 @@ class TestStoreSlugsFromApi(_CountryTestCase):
         )
         self.assertIsNone(ik.extract_store_slug({"content": [{"title": "bez linku"}]}))
         self.assertIsNone(ik.extract_store_slug([]))
+
+    def test_extract_store_slug_from_other_page_paths(self):
+        # Postacie linkow z offers/public w roznych krajach (2026-12-18).
+        cases = {
+            "https://www.ikea.com/nl/nl/circular/second-hand/#/amersfoort/888560230": "amersfoort",
+            "https://www.ikea.com/ch/fr/circular/second-hand/buy-from-ikea/#/aubonne/888575661": "aubonne",
+            "https://www.ikea.com/ro/ro/circular/second-hand/#/bucure%C8%99ti+b%C4%83neasa/1": "bucurești+băneasa",
+            "https://www.ikea.com/in/en/campaigns/circular-hub-store-pub85cf9260#/+hyderabad/888342369": "+hyderabad",
+        }
+        for url, slug in cases.items():
+            with self.subTest(url=url):
+                self.assertEqual(ik.extract_store_slug({"content": [{"url": url}]}), slug)
+        for bad in (
+            "https://evil.example/nl/nl/circular/second-hand/#/zle/1",
+            "https://www.ikea.com.evil.example/nl/nl/circular/second-hand/#/zle/1",
+            "https://www.ikea.com/nl/nl/circular/second-hand/?x=#/zle/1",
+        ):
+            with self.subTest(bad=bad):
+                self.assertIsNone(ik.extract_store_slug({"content": [{"url": bad}]}))
 
     def test_fetch_store_slug_uses_public_endpoint_of_store_country(self):
         session = mock.Mock()
