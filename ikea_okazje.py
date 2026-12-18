@@ -2,42 +2,42 @@
 """
 ikea_okazje.py
 
-Sprawdza dzial "Okazje na okraglo" (second-hand / buy-from-ikea) w
-wybranych sklepach IKEA i wysyla powiadomienie (e-mail i/lub Telegram),
-gdy pojawi sie szukany produkt.
+Checks the IKEA "Okazje na okraglo" section (second-hand / buy-from-ikea) in
+selected IKEA stores and sends a notification (e-mail and/or Telegram)
+when a wanted product shows up.
 
-Komendy Telegrama (tylko z czatu TELEGRAM_CHAT_ID):
-    /dodaj <slowo>     - dodaj slowo kluczowe
-    /usun <slowo>      - usun slowo kluczowe
-    /numer <nr>        - dodaj numer artykulu
-    /usunnumer <nr>    - usun numer artykulu
-    /sklepy [kraj]     - pokaz aktywne i dostepne sklepy (np. /sklepy de)
-    /dodajsklep <ID>   - dodaj sklep do monitoringu (z innego kraju: de:324)
-    /usunsklep <ID>    - usun sklep z monitoringu
-    /status            - pokaz monitorowane slowa/numery/sklepy i stan
-                         sprawdzania (ostatnie sprawdzenie, backoff, alert)
-    /oferty            - dopasowania z ostatniego sprawdzenia
-    /sprawdz           - sprawdz oferty teraz (nie w trakcie backoffu i nie
-                         czesciej niz co MIN_CHECK_INTERVAL_SECONDS)
-    /pomoc             - lista komend
+Telegram commands (only from the TELEGRAM_CHAT_ID chat):
+    /dodaj <slowo>     - add a keyword
+    /usun <slowo>      - remove a keyword
+    /numer <nr>        - add an article number
+    /usunnumer <nr>    - remove an article number
+    /sklepy [kraj]     - show active and available stores (e.g. /sklepy de)
+    /dodajsklep <ID>   - add a store to monitoring (other country: de:324)
+    /usunsklep <ID>    - remove a store from monitoring
+    /status            - show monitored keywords/numbers/stores and check
+                         state (last check, backoff, alert)
+    /oferty            - matches from the last check
+    /sprawdz           - check offers now (not during backoff and not
+                         more often than every MIN_CHECK_INTERVAL_SECONDS)
+    /pomoc             - list of commands
 
-Tryby pracy (RUN_MODE):
-    "cron"   (domyslny) - jedno przejscie i wyjscie; w trakcie backoffu
-               po 403/429 przejscie konczy sie bez zapytania do IKEA.
-    "daemon" - petla w tle (np. systemd): Telegram przez long polling
-               (TELEGRAM_LONG_POLL_SECONDS; 0 = co
-               TELEGRAM_POLL_INTERVAL_SECONDS), oferty co
-               CHECK_INTERVAL_SECONDS; lagodne zakonczenie po SIGTERM/SIGINT.
-    W obu trybach CHECK_HOURS (np. 8-22, czas lokalny) ogranicza zwykle
-    sprawdzanie ofert do tych godzin; /sprawdz dziala tez poza oknem.
+Run modes (RUN_MODE):
+    "cron"   (default) - a single pass, then exit; during backoff after
+               403/429 the pass ends without a request to IKEA.
+    "daemon" - background loop (e.g. systemd): Telegram via long polling
+               (TELEGRAM_LONG_POLL_SECONDS; 0 = every
+               TELEGRAM_POLL_INTERVAL_SECONDS), offers every
+               CHECK_INTERVAL_SECONDS; graceful shutdown on SIGTERM/SIGINT.
+    In both modes CHECK_HOURS (e.g. 8-22, local time) limits regular
+    offer checks to those hours; /sprawdz also works outside the window.
 
-Konfiguracja uzytkownika jest w ~/.config/ikea-okazje.env (patrz
-.env.example), nie w kodzie - aktualizacja skryptu jej nie nadpisze.
+User configuration lives in ~/.config/ikea-okazje.env (see
+.env.example), not in the code - updating the script will not overwrite it.
 
-Import modulu nie ma efektow ubocznych (nie czyta .env, nie dotyka plikow
-stanu); start aplikacji robi initialize_runtime(), wolana z main().
+Importing the module has no side effects (it does not read .env or touch
+state files); the application is started by initialize_runtime(), called from main().
 
-Wymagania: pip install curl_cffi
+Requirements: pip install curl_cffi
 """
 
 from __future__ import annotations
@@ -65,67 +65,67 @@ from email.utils import parsedate_to_datetime
 
 from curl_cffi import requests
 
-# ---------------- KONFIGURACJA TECHNICZNA (nie zmieniaj tego przez .env) ----------------
+# ---------------- TECHNICAL CONFIGURATION (do not change this via .env) ----------------
 API_URL = "https://web-api.ikea.com/circular/circular-asis/offers/grouped/search"
 
-PAGE_SIZE = "64"   # API ogranicza max rozmiar strony do 64
-MAX_PAGES = 20      # zabezpieczenie przed niekonczaca sie paginacja
+PAGE_SIZE = "64"   # the API limits the max page size to 64
+MAX_PAGES = 20      # safeguard against endless pagination
 
 MAX_RETRIES = 3
 RETRY_BASE_DELAY = 2.0
-# W obrebie jednego zapytania ponawiamy tylko przejsciowe 5xx. 403/429 to
-# blokada/rate limit: bez ponawiania w miejscu, od razu BlockedByServerError
-# i globalny backoff.
+# Within a single request we retry only transient 5xx. 403/429 means a
+# block/rate limit: no in-place retry, straight to BlockedByServerError
+# and the global backoff.
 RETRYABLE_STATUS_CODES = {500, 502, 503, 504}
 BLOCKING_STATUS_CODES = {403, 429}
 STORE_JITTER_RANGE = (1.0, 3.0)
 
-# Domyslny interwal sprawdzania ofert (45 min) - rzadkie, prywatne
-# sprawdzanie. CHECK_INTERVAL_SECONDS z .env ma pierwszenstwo.
+# Default offer check interval (45 min) - infrequent, private
+# checking. CHECK_INTERVAL_SECONDS from .env takes precedence.
 DEFAULT_CHECK_INTERVAL_SECONDS = 2700
-# Dolna granica CHECK_INTERVAL_SECONDS; mniejsza wartosc z .env jest
-# podnoszona z ostrzezeniem (czeste odpytywanie prywatnego API).
+# Lower bound for CHECK_INTERVAL_SECONDS; a smaller value from .env is
+# raised with a warning (frequent polling of a private API).
 MIN_CHECK_INTERVAL_SECONDS = 300
 DEFAULT_TELEGRAM_POLL_INTERVAL_SECONDS = 15
-# Long polling getUpdates w trybie daemon (TELEGRAM_LONG_POLL_SECONDS z
-# .env; 0 = krotkie odpytywanie co TELEGRAM_POLL_INTERVAL_SECONDS). Max 50:
-# z REQUEST_TIMEOUT daje 65 s na zapytanie, ponizej domyslnego
-# TimeoutStopSec=90s systemd.
+# getUpdates long polling in daemon mode (TELEGRAM_LONG_POLL_SECONDS from
+# .env; 0 = short polling every TELEGRAM_POLL_INTERVAL_SECONDS). Max 50:
+# together with REQUEST_TIMEOUT that gives 65 s per request, below the
+# systemd default TimeoutStopSec=90s.
 DEFAULT_TELEGRAM_LONG_POLL_SECONDS = 25
 MAX_TELEGRAM_LONG_POLL_SECONDS = 50
-# Minimalny odstep miedzy zapytaniami long pollingu - bez petli bez
-# czekania, gdy Telegram odpowiada od razu.
+# Minimum gap between long polling requests - avoids a loop without
+# waiting when Telegram responds immediately.
 TELEGRAM_LONG_POLL_MIN_INTERVAL_SECONDS = 1.0
 
-# Po tylu kolejnych nieudanych cyklach idzie alert o awarii monitora
-# (HEALTH_ALERT_AFTER_CYCLES z .env ma pierwszenstwo; 0 wylacza alert).
+# After this many consecutive failed cycles a monitor failure alert is sent
+# (HEALTH_ALERT_AFTER_CYCLES from .env takes precedence; 0 disables the alert).
 DEFAULT_HEALTH_ALERT_AFTER_CYCLES = 3
-# Limit opisu bledu w stanie i w alercie.
+# Limit for the error description in the state and in the alert.
 HEALTH_LAST_ERROR_MAX_CHARS = 300
 
-# Symetryczny jitter (+/- %) interwalu sprawdzania - rozbija sztywny rytm.
+# Symmetric jitter (+/- %) of the check interval - breaks up a rigid rhythm.
 CHECK_INTERVAL_JITTER_PERCENT = 25
 
-# Wykladniczy backoff po cyklu z 403/429. Jest GLOBALNY, nie per sklep:
-# wszystkie sklepy ida przez jeden endpoint, wiec blokada dotyczy calego
-# klienta. Stan jest trwaly (DYNAMIC_STATE_FILE, "blocking_backoff"), wiec
-# restart nie resetuje harmonogramu.
-# - pierwszy krok = max(CHECK_INTERVAL_SECONDS, BACKOFF_BASE_SECONDS), zeby
-#   backoff nigdy nie zwiekszal ruchu wzgledem normalnego interwalu;
-# - cap = max(pierwszy krok, BACKOFF_CAP_SECONDS);
-# - jitter backoffu tylko w gore - nie skraca max(backoff, Retry-After).
+# Exponential backoff after a cycle with 403/429. It is GLOBAL, not per store:
+# all stores go through one endpoint, so a block affects the whole
+# client. The state is persistent (DYNAMIC_STATE_FILE, "blocking_backoff"), so
+# a restart does not reset the schedule.
+# - first step = max(CHECK_INTERVAL_SECONDS, BACKOFF_BASE_SECONDS), so that
+#   backoff never increases traffic compared to the normal interval;
+# - cap = max(first step, BACKOFF_CAP_SECONDS);
+# - backoff jitter only upwards - it does not shorten max(backoff, Retry-After).
 BACKOFF_BASE_SECONDS = 60.0
 BACKOFF_CAP_SECONDS = 1800.0
 BACKOFF_JITTER_PERCENT = 20
 
-# "chrome" to alias curl_cffi na NAJNOWSZY profil Chrome w zainstalowanej
-# wersji biblioteki (dziala od 0.7.0). Biblioteka sama ustawia wtedy
-# user-agent i sec-ch-ua* zgodne z fingerprintem TLS, wiec nie wpisujemy ich
-# recznie - reczny zestaw rozjezdzalby sie z fingerprintem po aktualizacji.
+# "chrome" is a curl_cffi alias for the NEWEST Chrome profile in the installed
+# library version (works since 0.7.0). The library then sets the
+# user-agent and sec-ch-ua* to match the TLS fingerprint itself, so we do not
+# set them by hand - a manual set would drift from the fingerprint after an update.
 IMPERSONATE_TARGET = "chrome"
 
-# Naglowki zapytania XHR do API, nadpisujace domyslne naglowki nawigacji
-# przegladarki. Celowo bez user-agent i sec-ch-ua* (patrz wyzej).
+# Headers of the XHR request to the API, overriding the browser's default
+# navigation headers. Deliberately without user-agent and sec-ch-ua* (see above).
 REQUEST_HEADERS = {
     "accept": "application/json, text/plain, */*",
     "accept-language": "pl-PL,pl;q=0.8",
@@ -139,9 +139,9 @@ REQUEST_HEADERS = {
 }
 
 
-# Trwaly stan globalnego backoffu po 403/429 (klucz "blocking_backoff").
-# next_allowed_check_at to czas scienny (time.time()), bo musi przetrwac
-# restart procesu; petla daemona odlicza czas zegarem monotonicznym.
+# Persistent state of the global backoff after 403/429 ("blocking_backoff" key).
+# next_allowed_check_at is wall-clock time (time.time()), because it must survive
+# a process restart; the daemon loop counts time with a monotonic clock.
 @dataclass
 class BackoffState:
     failure_count: int = 0
@@ -159,9 +159,9 @@ class BackoffState:
 
     @classmethod
     def from_dict(cls, data) -> "BackoffState":
-        """Odtwarza stan z JSON; odporne na brakujace lub niepoprawne pola.
-        Uszkodzona wartosc (tekst, NaN, inf) nie moze wywrocic daemona ani
-        sprawdzenia backoffu w cron - staje sie None (brak wartosci)."""
+        """Restores the state from JSON; tolerant of missing or invalid fields.
+        A corrupted value (text, NaN, inf) must not crash the daemon or the
+        backoff check in cron - it becomes None (no value)."""
         if not isinstance(data, dict):
             return cls()
         try:
@@ -178,7 +178,7 @@ class BackoffState:
 
 
 def _finite_float_or_none(value) -> "float | None":
-    """Skonczona liczba z JSON jako float; bool, tekst, NaN i inf -> None."""
+    """A finite number from JSON as float; bool, text, NaN and inf -> None."""
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
     try:
@@ -193,19 +193,19 @@ RAW_DUMP_FILE = os.path.expanduser("~/.ikea_okazje_last_raw.json")
 CONFIG_FILE = os.path.expanduser("~/.config/ikea-okazje.env")
 DYNAMIC_STATE_FILE = os.path.expanduser("~/.ikea_okazje_dynamic.json")
 TELEGRAM_OFFSET_FILE = os.path.expanduser("~/.ikea_okazje_telegram_offset.json")
-# Dopasowania z ostatniego sprawdzenia (dla /oferty i /status).
+# Matches from the last check (for /oferty and /status).
 LAST_MATCHES_FILE = os.path.expanduser("~/.ikea_okazje_last_matches.json")
-# Listy sklepow pobrane z ikea.com (dla /sklepy <kraj> i /dodajsklep).
+# Store lists fetched from ikea.com (for /sklepy <kraj> and /dodajsklep).
 STORE_CATALOG_FILE = os.path.expanduser("~/.ikea_okazje_stores.json")
-# Slugi sklepow do linkow rezerwacji, poznane z API (patrz OFFERS_PUBLIC_URL).
+# Store slugs for reservation links, learned from the API (see OFFERS_PUBLIC_URL).
 STORE_SLUGS_FILE = os.path.expanduser("~/.ikea_okazje_store_slugs.json")
 
 SMTP_TIMEOUT = 30
 REQUEST_TIMEOUT = 15
 
-# Sklepy IKEA w Polsce: storeId -> nazwa + slug strony "Okazje na Okraglo".
-# Uzywane przez komendy sklepow i linki rezerwacji (gdy STORE_URL_SLUGS z
-# .env nie ma wpisu). store_display_name() obcina przedrostek "IKEA ".
+# IKEA stores in Poland: storeId -> name + slug of the "Okazje na Okraglo" page.
+# Used by the store commands and reservation links (when STORE_URL_SLUGS from
+# .env has no entry). store_display_name() strips the "IKEA " prefix.
 KNOWN_STORES = {
     "1224": {"name": "IKEA Bielsko-Biala", "slug": "bielsko+biala"},
     "429": {"name": "IKEA Bydgoszcz", "slug": "bydgoszcz"},
@@ -221,11 +221,11 @@ KNOWN_STORES = {
     "294": {"name": "IKEA Wroclaw", "slug": "wrocław"},
 }
 
-# Kraje (rynki IKEA): kod kraju z adresu ikea.com/<kraj>/<jezyk>/ -> domyslny
-# jezyk strony. Jezyk idzie do API (languageCode) i do adresow stron.
-# COUNTRY_LANGUAGES z .env nadpisuje jezyk (np. ch:fr) albo dodaje kraj
-# spoza tej listy. Sklep bez przedrostka kraju (np. 294) nalezy do COUNTRY
-# z .env (domyslnie pl); sklep z innego kraju to <kraj>:<numer>, np. de:324.
+# Countries (IKEA markets): country code from the ikea.com/<country>/<language>/ address -> default
+# page language. The language goes to the API (languageCode) and to page addresses.
+# COUNTRY_LANGUAGES from .env overrides the language (e.g. ch:fr) or adds a country
+# outside this list. A store without a country prefix (e.g. 294) belongs to COUNTRY
+# from .env (default pl); a store from another country is <country>:<number>, e.g. de:324.
 DEFAULT_COUNTRY = "pl"
 IKEA_MARKET_LANGUAGES = {
     "at": "de", "au": "en", "be": "nl", "ca": "en", "ch": "de", "cz": "cs",
@@ -235,20 +235,20 @@ IKEA_MARKET_LANGUAGES = {
     "nz": "en", "pl": "pl", "pt": "pt", "ro": "ro", "rs": "sr", "se": "sv",
     "si": "sl", "sk": "sk", "us": "en",
 }
-# Kraje, w ktorych IKEA miala oferty "Okazji na okraglo" online przy
-# sprawdzeniu CIRCULAR_ONLINE_CHECKED_AT (lista sklepow, offers/public
-# i grouped/search). Ee, lt i lv maja liste sklepow, ale wtedy zero ofert.
-# Kraj spoza zbioru /dodajsklep dodaje z ostrzezeniem.
+# Countries in which IKEA had "Okazje na okraglo" offers online at the
+# check on CIRCULAR_ONLINE_CHECKED_AT (store list, offers/public
+# and grouped/search). Ee, lt and lv have a store list, but had zero offers then.
+# /dodajsklep adds a country outside this set with a warning.
 CIRCULAR_ONLINE_CHECKED_AT = "2026-12-18"
 CIRCULAR_ONLINE_COUNTRIES = frozenset({
     "at", "au", "be", "ca", "ch", "cz", "de", "dk", "es", "fi", "fr", "gb",
     "hr", "hu", "ie", "in", "it", "jp", "kr", "nl", "no", "nz", "pl", "pt",
     "ro", "rs", "se", "si", "sk", "us",
 })
-# Sciezka strony "Okazje na okraglo" po ikea.com/<kraj>/<jezyk>/, gdy inna
-# niz DEFAULT_SECOND_HAND_PAGE_PATH (z linkow w offers/public, sprawdzone
-# CIRCULAR_ONLINE_CHECKED_AT). Klucz "<kraj>/<jezyk>" ma pierwszenstwo
-# przed samym krajem (Hiszpania: es/es i es/ca maja rozne sciezki).
+# Path of the "Okazje na okraglo" page after ikea.com/<country>/<language>/, when it differs
+# from DEFAULT_SECOND_HAND_PAGE_PATH (from links in offers/public, checked on
+# CIRCULAR_ONLINE_CHECKED_AT). A "<country>/<language>" key takes precedence
+# over the country alone (Spain: es/es and es/ca have different paths).
 DEFAULT_SECOND_HAND_PAGE_PATH = "second-hand/buy-from-ikea/"
 SECOND_HAND_PAGE_PATHS = {
     "ch": "circular/second-hand/buy-from-ikea/",
@@ -263,32 +263,32 @@ SECOND_HAND_PAGE_PATHS = {
     "sk": "circular/second-hand/", "us": "circular/second-hand/",
     "in": "campaigns/circular-hub-store-pub85cf9260",
 }
-# Wbudowane listy sklepow (bez zapytania do IKEA) - na razie tylko Polska.
+# Built-in store lists (no request to IKEA) - only Poland for now.
 BUILTIN_STORES = {"pl": KNOWN_STORES}
 
-# Lista sklepow kraju z ikea.com (ten sam plik, z ktorego korzysta strona
-# IKEA). Pobierana tylko przez komendy sklepow w Telegramie i trzymana w
-# STORE_CATALOG_FILE, wiec nie dodaje zapytan do zwyklego sprawdzania ofert.
+# A country's store list from ikea.com (the same file the IKEA website
+# uses). Fetched only by the Telegram store commands and kept in
+# STORE_CATALOG_FILE, so it adds no requests to regular offer checks.
 STORE_CATALOG_URL = (
     "https://www.ikea.com/{country}/{language}/meta-data/informera/"
     "stores-suggested-detailed.json"
 )
-# Lista sklepow zmienia sie rzadko - odswiezamy ja najwyzej raz na tydzien.
+# The store list changes rarely - we refresh it at most once a week.
 STORE_CATALOG_MAX_AGE_SECONDS = 7 * 24 * 3600
 
-# Drugi endpoint ofert IKEA: zwraca przy ofercie gotowy link
-# (.../<strona second-hand>#/<slug sklepu>/<numer oferty>), ale ma
-# inne pola niz API_URL. Uzywamy go tylko, zeby raz poznac slug sklepu,
-# ktorego nie ma w STORE_URL_SLUGS ani w KNOWN_STORES - jedno zapytanie na
-# sklep, zapamietane w STORE_SLUGS_FILE.
+# Second IKEA offers endpoint: returns a ready link with each offer
+# (.../<second-hand page>#/<store slug>/<offer number>), but has
+# different fields than API_URL. We use it only to learn once the slug of a store
+# that is neither in STORE_URL_SLUGS nor in KNOWN_STORES - one request per
+# store, remembered in STORE_SLUGS_FILE.
 OFFERS_PUBLIC_URL = (
     "https://web-api.ikea.com/circular/circular-asis/offers/public/{country}/{language}"
 )
-# Sklep bez ofert (albo bez linku w odpowiedzi) sprawdzamy ponownie
-# najwczesniej po dobie.
+# A store without offers (or without a link in the response) is checked again
+# no sooner than after a day.
 STORE_SLUG_RETRY_SECONDS = 24 * 3600
-# Sciezka strony rozni sie miedzy krajami (patrz SECOND_HAND_PAGE_PATHS),
-# wiec slug bierzemy z fragmentu "#/<slug>/" dowolnej strony ikea.com/<kraj>/<jezyk>/.
+# The page path differs between countries (see SECOND_HAND_PAGE_PATHS),
+# so we take the slug from the "#/<slug>/" fragment of any ikea.com/<country>/<language>/ page.
 STORE_SLUG_FROM_URL_PATTERN = re.compile(
     r"^https://www\.ikea\.com/[a-z]{2}/[a-z]{2}/[^?#]*#/([^/?#]+)/"
 )
@@ -296,24 +296,24 @@ STORE_SLUG_FROM_URL_PATTERN = re.compile(
 
 
 def log(message: str, to_stderr: bool = False) -> None:
-    # flush: pod systemd stdout to pipe z buforowaniem blokowym, bez tego
-    # wpisy trafiaja do journalctl z duzym opoznieniem.
+    # flush: under systemd stdout is a block-buffered pipe; without this
+    # entries reach journalctl with a long delay.
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     line = f"[{timestamp}] {message}"
     print(line, file=sys.stderr if to_stderr else sys.stdout, flush=True)
 
 
 class ConfigError(RuntimeError):
-    """Bledna konfiguracja (.env, jego uprawnienia, zmienne srodowiskowe).
-    main() konczy wtedy proces kodem EXIT_CONFIG_ERROR zamiast tracebacku."""
+    """Invalid configuration (.env, its permissions, environment variables).
+    main() then ends the process with EXIT_CONFIG_ERROR instead of a traceback."""
 
 
-# Kod wyjscia przy bledzie konfiguracji (EX_CONFIG z sysexits.h). Jest w
-# RestartPreventExitStatus uslugi - systemd nie restartuje co 15 s.
+# Exit code for a configuration error (EX_CONFIG from sysexits.h). It is in the
+# service's RestartPreventExitStatus - systemd does not restart every 15 s.
 EXIT_CONFIG_ERROR = 78
 
-# Klucze, dla ktorych obciety komentarz w linii daje ostrzezenie: '#' w
-# hasle/tokenie bez cudzyslowu to zwykle pomylka, a nie komentarz.
+# Keys for which a stripped inline comment triggers a warning: '#' in an
+# unquoted password/token is usually a mistake, not a comment.
 INLINE_COMMENT_WARNING_KEYS = ("SMTP_PASS", "SMTP_USER", "TELEGRAM_BOT_TOKEN")
 
 
@@ -322,17 +322,17 @@ def load_env_file(path: str) -> dict:
     if not os.path.isfile(path):
         return values
 
-    # Na Windowsie bity uprawnien POSIX nic nie mowia o dostepie (decyduja
-    # ACL NTFS, a os.stat() zwraca zawsze 0o666/0o444), wiec sprawdzamy je
-    # tylko tam, gdzie chmod 600 jest mozliwy. Pod WSL to zwykly Linux.
+    # On Windows POSIX permission bits say nothing about access (NTFS ACLs
+    # decide, and os.stat() always returns 0o666/0o444), so we check them
+    # only where chmod 600 is possible. Under WSL it is plain Linux.
     permissions = os.stat(path).st_mode & 0o777
     if os.name != "nt" and permissions & 0o077:
         raise ConfigError(
             f"Zbyt szerokie uprawnienia pliku {path}: {oct(permissions)}. Ustaw chmod 600."
         )
 
-    # utf-8-sig: Notatnik Windows potrafi zapisac UTF-8 z BOM; bez tego BOM
-    # doklejalby sie do pierwszego klucza i ten wpis bylby po cichu pomijany.
+    # utf-8-sig: Windows Notepad may save UTF-8 with a BOM; without this the BOM
+    # would stick to the first key and that entry would be silently skipped.
     with open(path, "r", encoding="utf-8-sig") as f:
         for line_number, line in enumerate(f, 1):
             line = line.strip()
@@ -347,9 +347,9 @@ def load_env_file(path: str) -> dict:
 
 
 def _parse_env_value(raw_value: str, path: str, line_number: int, key: str) -> str:
-    """Wartosc z linii .env. W cudzyslowie ('...' albo "...") brana doslownie
-    (moze zawierac '#' i spacje); bez cudzyslowu komentarz zaczyna '#' po
-    bialym znaku. Bledy nie pokazuja wartosci - to moze byc haslo."""
+    """Value from a .env line. In quotes ('...' or "...") taken literally
+    (may contain '#' and spaces); without quotes a comment starts with '#' after
+    whitespace. Errors do not show the value - it may be a password."""
     value = raw_value.strip()
     if value[:1] in ("'", '"'):
         quote = value[0]
@@ -370,10 +370,10 @@ def _parse_env_value(raw_value: str, path: str, line_number: int, key: str) -> s
     if comment:
         if key in INLINE_COMMENT_WARNING_KEYS:
             log(
-                f"UWAGA: {path}, linia {line_number} (klucz {key}): wartosc bez "
-                "cudzyslowu zawiera ' #' - reszta linii od '#' zostala pominieta "
-                "jako komentarz. Jesli '#' jest czescia wartosci, wpisz ja "
-                f"w cudzyslowie, np. {key}='...'.",
+                f"WARNING: {path}, line {line_number} (key {key}): unquoted value "
+                "contains ' #' - the rest of the line from '#' was skipped "
+                "as a comment. If '#' is part of the value, put the value "
+                f"in quotes, e.g. {key}='...'.",
                 to_stderr=True,
             )
         return raw_value[:comment.start()].strip()
@@ -387,17 +387,17 @@ def parse_list(raw, default):
 
 
 def _parse_config_number(raw, key: str, allow_percent: bool = False):
-    """Liczba z .env (int, a gdy sie nie da - float) albo None dla pustej
-    wartosci. Przecinek dziesietny (299,99) jest akceptowany, z
-    allow_percent takze koncowe '%'. Tekst, ktory nie jest skonczona
-    liczba, konczy start ConfigError, zamiast cicho wylaczyc filtr."""
+    """Number from .env (int, or float if that fails) or None for an empty
+    value. A decimal comma (299,99) is accepted, and with
+    allow_percent also a trailing '%'. Text that is not a finite
+    number aborts startup with ConfigError instead of silently disabling the filter."""
     if raw is None or raw.strip() == "":
         return None
     text = raw.strip()
     number_text = text
     if allow_percent and number_text.endswith("%"):
         number_text = number_text[:-1].rstrip()
-    # Po polsku liczby pisze sie z przecinkiem dziesietnym (299,99).
+    # In Polish numbers are written with a decimal comma (299,99).
     number_text = number_text.replace(",", ".")
     try:
         return int(number_text)
@@ -415,8 +415,8 @@ def _parse_config_number(raw, key: str, allow_percent: bool = False):
 
 
 def parse_optional_non_negative_number(raw, key: str, allow_percent: bool = False):
-    """Filtr liczbowy (MIN_DISCOUNT_PERCENT, MAX_PRICE): pusty -> None
-    (wylaczony), ujemny lub nie-liczba -> ConfigError."""
+    """Numeric filter (MIN_DISCOUNT_PERCENT, MAX_PRICE): empty -> None
+    (disabled), negative or not a number -> ConfigError."""
     value = _parse_config_number(raw, key, allow_percent=allow_percent)
     if value is not None and value < 0:
         raise ConfigError(
@@ -427,16 +427,16 @@ def parse_optional_non_negative_number(raw, key: str, allow_percent: bool = Fals
 
 
 def parse_positive_number(raw, key: str, default, zero_means_default: bool = False):
-    """Dodatnia liczba z .env; pusty -> default, < 0 lub nie-liczba ->
-    ConfigError. 0 -> ConfigError, a z zero_means_default -> default z
-    ostrzezeniem (tak dzialaly interwaly w starszych wersjach)."""
+    """Positive number from .env; empty -> default, < 0 or not a number ->
+    ConfigError. 0 -> ConfigError, or with zero_means_default -> default with
+    a warning (that is how intervals worked in older versions)."""
     value = _parse_config_number(raw, key)
     if value is None:
         return default
     if value == 0 and zero_means_default:
         log(
-            f"UWAGA: {key}=0 w {CONFIG_FILE} - uzywam wartosci domyslnej "
-            f"{default}s. Usun wpis albo ustaw liczbe wieksza od zera.",
+            f"WARNING: {key}=0 in {CONFIG_FILE} - using the default value "
+            f"{default}s. Remove the entry or set a number greater than zero.",
             to_stderr=True,
         )
         return default
@@ -449,16 +449,16 @@ def parse_positive_number(raw, key: str, default, zero_means_default: bool = Fal
 
 
 def parse_check_interval_seconds(raw):
-    """CHECK_INTERVAL_SECONDS: pusty albo 0 -> DEFAULT_CHECK_INTERVAL_SECONDS.
-    Wartosc ponizej MIN_CHECK_INTERVAL_SECONDS jest podnoszona z
-    ostrzezeniem zamiast bledu, zeby istniejace instalacje dalej startowaly."""
+    """CHECK_INTERVAL_SECONDS: empty or 0 -> DEFAULT_CHECK_INTERVAL_SECONDS.
+    A value below MIN_CHECK_INTERVAL_SECONDS is raised with a
+    warning instead of an error, so existing installations still start."""
     value = parse_positive_number(
         raw, "CHECK_INTERVAL_SECONDS", DEFAULT_CHECK_INTERVAL_SECONDS, zero_means_default=True
     )
     if value < MIN_CHECK_INTERVAL_SECONDS:
         log(
-            f"UWAGA: CHECK_INTERVAL_SECONDS={value} w {CONFIG_FILE} jest ponizej "
-            f"minimum {MIN_CHECK_INTERVAL_SECONDS}s - uzywam {MIN_CHECK_INTERVAL_SECONDS}s.",
+            f"WARNING: CHECK_INTERVAL_SECONDS={value} in {CONFIG_FILE} is below "
+            f"the minimum {MIN_CHECK_INTERVAL_SECONDS}s - using {MIN_CHECK_INTERVAL_SECONDS}s.",
             to_stderr=True,
         )
         return MIN_CHECK_INTERVAL_SECONDS
@@ -466,8 +466,8 @@ def parse_check_interval_seconds(raw):
 
 
 def parse_non_negative_int(raw, key: str, default: int, max_value: "int | None" = None) -> int:
-    """Liczba calkowita >= 0 (i <= max_value, jesli podane) z .env; pusty ->
-    default, inna wartosc -> ConfigError."""
+    """Integer >= 0 (and <= max_value, if given) from .env; empty ->
+    default, any other value -> ConfigError."""
     if raw is None or raw.strip() == "":
         return default
     text = raw.strip()
@@ -487,8 +487,8 @@ def parse_non_negative_int(raw, key: str, default: int, max_value: "int | None" 
 
 
 def parse_run_mode(raw) -> str:
-    """Waliduje RUN_MODE (jak parse_smtp_mode()): pusty -> 'cron', literowka
-    konczy start ConfigError zamiast cicho wlaczyc tryb cron."""
+    """Validates RUN_MODE (like parse_smtp_mode()): empty -> 'cron', a typo
+    aborts startup with ConfigError instead of silently enabling cron mode."""
     value = ("" if raw is None else raw).strip()
     mode = value.lower() or "cron"
     if mode not in ("cron", "daemon"):
@@ -500,9 +500,9 @@ def parse_run_mode(raw) -> str:
 
 
 def parse_check_hours(raw) -> "tuple | None":
-    """CHECK_HOURS 'H-H' (godziny 0..24, od pelnej godziny poczatku do
-    pelnej godziny konca, bez niej; poczatek > koniec - okno przez polnoc).
-    Pusty -> None (bez ograniczen); zly format, zakres albo puste okno ->
+    """CHECK_HOURS 'H-H' (hours 0..24, from the full start hour to the
+    full end hour, exclusive; start > end - window across midnight).
+    Empty -> None (no limits); bad format, range or empty window ->
     ConfigError."""
     if raw is None or raw.strip() == "":
         return None
@@ -513,7 +513,7 @@ def parse_check_hours(raw) -> "tuple | None":
         window is None
         or not all(0 <= hour <= 24 for hour in window)
         or window[0] == window[1]
-        or window == (24, 0)  # od polnocy do polnocy wstecz - okno puste
+        or window == (24, 0)  # from midnight back to midnight - empty window
     ):
         raise ConfigError(
             f"Nieprawidlowe CHECK_HOURS w {CONFIG_FILE}: '{text}' - oczekiwany "
@@ -530,9 +530,9 @@ def parse_bool(raw, default):
 
 
 def parse_store_url_slugs(raw: str, default: dict) -> dict:
-    """Parsuje STORE_URL_SLUGS ("ID:slug,kraj:ID:slug") do {klucz sklepu:
-    slug}; klucz jak w STORE_IDS (patrz store_key()). Niepoprawne wpisy sa
-    pomijane; gdy nie ma zadnego poprawnego - default."""
+    """Parses STORE_URL_SLUGS ("ID:slug,country:ID:slug") into {store key:
+    slug}; key as in STORE_IDS (see store_key()). Invalid entries are
+    skipped; if there is no valid one - default."""
     if not raw or not raw.strip():
         return default
     result = {}
@@ -548,7 +548,7 @@ def parse_store_url_slugs(raw: str, default: dict) -> dict:
             and COUNTRY_CODE_PATTERN.fullmatch(parts[0])
             and parts[1].isdigit()
         ):
-            # kraj:ID:slug, np. de:324:berlin+lichtenberg
+            # country:ID:slug, e.g. de:324:berlin+lichtenberg
             key = store_key(parts[0].lower(), parts[1])
             slug = parts[2]
         else:
@@ -565,8 +565,8 @@ LANGUAGE_CODE_PATTERN = re.compile(r"[A-Za-z]{2}")
 
 
 def parse_country(raw) -> str:
-    """COUNTRY: kraj sklepow podanych bez przedrostka (np. 294). Pusty -> pl;
-    kraj spoza IKEA_MARKET_LANGUAGES i COUNTRY_LANGUAGES -> ConfigError."""
+    """COUNTRY: country of stores given without a prefix (e.g. 294). Empty -> pl;
+    country outside IKEA_MARKET_LANGUAGES and COUNTRY_LANGUAGES -> ConfigError."""
     value = ("" if raw is None else raw).strip()
     country = value.lower() or DEFAULT_COUNTRY
     if not COUNTRY_CODE_PATTERN.fullmatch(country) or market_language(country) is None:
@@ -579,8 +579,8 @@ def parse_country(raw) -> str:
 
 
 def parse_country_languages(raw) -> dict:
-    """COUNTRY_LANGUAGES ("ch:fr,be:fr") -> {kraj: jezyk}. Pusty -> {}; zly
-    wpis -> ConfigError (cicho pominiety dalby zapytania w zlym jezyku)."""
+    """COUNTRY_LANGUAGES ("ch:fr,be:fr") -> {country: language}. Empty -> {}; bad
+    entry -> ConfigError (skipping it silently would query in the wrong language)."""
     if raw is None or raw.strip() == "":
         return {}
     result = {}
@@ -601,13 +601,13 @@ def parse_country_languages(raw) -> dict:
     return result
 
 
-# MAX_PRICE_<WALUTA> (np. MAX_PRICE_EUR=80): limit ceny dla jednej waluty.
+# MAX_PRICE_<CURRENCY> (e.g. MAX_PRICE_EUR=80): price limit for a single currency.
 MAX_PRICE_CURRENCY_KEY_PATTERN = re.compile(r"MAX_PRICE_([A-Za-z]{3})")
 
 
 def parse_max_prices_by_currency(env: dict) -> dict:
-    """{WALUTA: limit} z kluczy MAX_PRICE_<WALUTA>; puste wartosci sa
-    pomijane, zla wartosc konczy start ConfigError (jak MAX_PRICE)."""
+    """{CURRENCY: limit} from MAX_PRICE_<CURRENCY> keys; empty values are
+    skipped, a bad value aborts startup with ConfigError (like MAX_PRICE)."""
     result = {}
     for key, raw in env.items():
         match = MAX_PRICE_CURRENCY_KEY_PATTERN.fullmatch(key)
@@ -620,13 +620,13 @@ def parse_max_prices_by_currency(env: dict) -> dict:
 
 
 def parse_store_ids_setting(raw) -> list:
-    """STORE_IDS z .env -> lista kluczy sklepow (patrz store_key()). Wpis
-    z nieznanym krajem konczy start ConfigError."""
+    """STORE_IDS from .env -> list of store keys (see store_key()). An entry
+    with an unknown country aborts startup with ConfigError."""
     result = []
     for entry in parse_list(raw, ["294"]):
         ref = parse_store_ref(entry)
         if ref is None:
-            key = entry  # nietypowy wpis jak w starszych wersjach - bez zmian
+            key = entry  # unusual entry as in older versions - unchanged
         else:
             country, store_id = ref
             if market_language(country) is None:
@@ -641,14 +641,14 @@ def parse_store_ids_setting(raw) -> list:
 
 
 def normalize_article_number(value) -> str:
-    """Zostawia same cyfry ('905.574.19', '905 574 19', 90557419 ->
-    '90557419'), zeby porownywac numery z .env, Telegrama i API."""
+    """Keeps digits only ('905.574.19', '905 574 19', 90557419 ->
+    '90557419'), to compare numbers from .env, Telegram and the API."""
     return "".join(char for char in str(value) if char.isdigit())
 
 
 def normalize_article_numbers(values) -> list:
-    """Normalizuje liste numerow; usuwa duplikaty (zachowujac kolejnosc) i
-    wpisy bez cyfr."""
+    """Normalizes a list of numbers; removes duplicates (keeping order) and
+    entries without digits."""
     result = []
     for value in values:
         normalized = normalize_article_number(value)
@@ -658,8 +658,8 @@ def normalize_article_numbers(values) -> list:
 
 
 def parse_smtp_mode(raw) -> str:
-    """Waliduje SMTP_MODE. Nieznana wartosc (np. literowka) konczy start
-    ConfigError, zamiast cicho wpasc w ktorys tryb. 'disabled' wylacza
+    """Validates SMTP_MODE. An unknown value (e.g. a typo) aborts startup with
+    ConfigError instead of silently falling into some mode. 'disabled' turns off
     e-mail."""
     value = ("" if raw is None else raw).strip()
     mode = value.lower()
@@ -671,14 +671,14 @@ def parse_smtp_mode(raw) -> str:
     return mode
 
 
-# Format tokenu od @BotFather: <id bota>:<sekret>. Token trafia do URL, wiec
-# spacja albo inny znak dalby blad z tokenem w tresci (http.client).
+# Token format from @BotFather: <bot id>:<secret>. The token goes into the URL, so
+# a space or another character would cause an error with the token in its text (http.client).
 TELEGRAM_BOT_TOKEN_PATTERN = re.compile(r"[0-9]+:[A-Za-z0-9_-]+")
 
 
 def validate_telegram_bot_token(token) -> None:
-    """Pusty token -> Telegram wylaczony; inny niz <liczba>:<znaki> ->
-    ConfigError. Komunikat nigdy nie zawiera tokenu."""
+    """Empty token -> Telegram disabled; other than <number>:<chars> ->
+    ConfigError. The message never contains the token."""
     if token and not TELEGRAM_BOT_TOKEN_PATTERN.fullmatch(token):
         raise ConfigError(
             f"Nieprawidlowy format TELEGRAM_BOT_TOKEN (w {CONFIG_FILE} albo w "
@@ -697,10 +697,10 @@ def validate_notification_config(
     telegram_bot_token,
     telegram_chat_id,
 ) -> None:
-    """Przy starcie wymaga co najmniej jednego kompletnego kanalu
-    powiadomien (zamiast bledu przy pierwszej wysylce) i odrzuca
-    niekompletny wlaczony e-mail lub polowiczny Telegram. Dostaje wartosci
-    efektywne (po fallbackach); use_smtp_auth musi odpowiadac USE_AUTH."""
+    """At startup requires at least one complete notification channel
+    (instead of an error on the first send) and rejects an incomplete
+    enabled e-mail or a half-configured Telegram. Receives the effective
+    values (after fallbacks); use_smtp_auth must match USE_AUTH."""
     has_token = bool(telegram_bot_token)
     has_chat_id = bool(telegram_chat_id)
 
@@ -744,8 +744,8 @@ def validate_notification_config(
         )
 
 
-# ---------------- USTAWIENIA UZYTKOWNIKA (z ~/.config/ikea-okazje.env) ----------------
-# Nieszkodliwe defaulty; prawdziwe wartosci przypisuje initialize_runtime().
+# ---------------- USER SETTINGS (from ~/.config/ikea-okazje.env) ----------------
+# Harmless defaults; the real values are assigned by initialize_runtime().
 ENV: dict = {}
 
 BASE_STORE_IDS = ["294"]
@@ -755,8 +755,8 @@ BASE_SEARCH_ARTICLE_NUMBERS: list = []
 MIN_DISCOUNT_PERCENT = None
 MAX_PRICE = None
 KEYWORDS_EXCLUDE: list = []
-# True: slowa kluczowe tylko jako cale slowa/frazy (KEYWORDS_EXCLUDE nadal
-# jako fragment tekstu).
+# True: keywords match only as whole words/phrases (KEYWORDS_EXCLUDE still
+# matches as a text fragment).
 MATCH_WHOLE_WORDS = False
 
 ALERT_EXISTING_ON_FIRST_RUN = False
@@ -769,16 +769,16 @@ CHECK_INTERVAL_SECONDS = DEFAULT_CHECK_INTERVAL_SECONDS
 TELEGRAM_POLL_INTERVAL_SECONDS = DEFAULT_TELEGRAM_POLL_INTERVAL_SECONDS
 TELEGRAM_LONG_POLL_SECONDS = DEFAULT_TELEGRAM_LONG_POLL_SECONDS
 HEALTH_ALERT_AFTER_CYCLES = DEFAULT_HEALTH_ALERT_AFTER_CYCLES
-# Okno godzinowe sprawdzania ofert (start, koniec) albo None - bez ograniczen.
+# Check hours window for offers (start, end) or None - no restrictions.
 CHECK_HOURS = None
 
 STORE_URL_SLUGS: dict = {}
 
-# Kraj sklepow bez przedrostka (COUNTRY) i nadpisania jezykow krajow.
+# Country of stores without a prefix (COUNTRY) and country language overrides.
 COUNTRY = DEFAULT_COUNTRY
 COUNTRY_LANGUAGES: dict = {}
-# Limity ceny dla pojedynczych walut (MAX_PRICE_<WALUTA>); MAX_PRICE dotyczy
-# walut bez wlasnego limitu.
+# Price limits for individual currencies (MAX_PRICE_<CURRENCY>); MAX_PRICE applies
+# to currencies without their own limit.
 MAX_PRICE_BY_CURRENCY: dict = {}
 
 SMTP_HOST = None
@@ -793,8 +793,8 @@ EMAIL_TO = None
 TELEGRAM_BOT_TOKEN = None
 TELEGRAM_CHAT_ID = None
 TELEGRAM_ENABLED = False
-# Nazwa tego bota z getMe (bez '@'); pobierana dopiero przy pierwszej
-# komendzie z @nazwa i trzymana w pamieci procesu.
+# This bot's name from getMe (without '@'); fetched only on the first
+# command with @name and kept in process memory.
 TELEGRAM_BOT_USERNAME = None
 
 DYNAMIC_STATE: dict = {}
@@ -802,35 +802,35 @@ SEARCH_TERMS: list = []
 SEARCH_ARTICLE_NUMBERS: list = []
 STORE_IDS: list = []
 NORMALIZED_TERMS: list = []
-# Skompilowane wzorce NORMALIZED_TERMS dla MATCH_WHOLE_WORDS.
+# Compiled NORMALIZED_TERMS patterns for MATCH_WHOLE_WORDS.
 WHOLE_WORD_TERM_PATTERNS: list = []
 NORMALIZED_EXCLUDE: list = []
 # ----------------------------------------------------------------------------------------
 
-# Sygnal zamkniecia trybu daemon; handlery sygnalow instaluje dopiero run_daemon().
+# Shutdown signal for daemon mode; signal handlers are installed only by run_daemon().
 SHUTDOWN_EVENT = threading.Event()
-# Prosba o sprawdzenie ofert od razu (/sprawdz): ustawia handle_command(),
-# konsumuja run_daemon() i main() w trybie cron.
+# Request to check offers right away (/sprawdz): set by handle_command(),
+# consumed by run_daemon() and by main() in cron mode.
 FORCE_CHECK_REQUESTED = threading.Event()
 
 
-# ---------------- KRAJE I KLUCZE SKLEPOW ----------------
-# Klucz sklepu w STORE_IDS: sam numer dla sklepu z COUNTRY (np. "294"),
-# "<kraj>:<numer>" dla innego kraju (np. "de:324"). Do API idzie sam numer.
+# ---------------- COUNTRIES AND STORE KEYS ----------------
+# Store key in STORE_IDS: just the number for a store in COUNTRY (e.g. "294"),
+# "<country>:<number>" for another country (e.g. "de:324"). The API gets just the number.
 
 # "294", "de:324", "DE:324", "de 324"
 STORE_REF_PATTERN = re.compile(r"(?:([A-Za-z]{2})\s*[:\s]\s*)?([0-9]+)")
 
 
 def market_language(country) -> "str | None":
-    """Jezyk strony IKEA danego kraju (COUNTRY_LANGUAGES ma pierwszenstwo)
-    albo None dla nieznanego kraju."""
+    """Language of the IKEA site for the given country (COUNTRY_LANGUAGES takes
+    precedence) or None for an unknown country."""
     country = str(country).lower()
     return COUNTRY_LANGUAGES.get(country) or IKEA_MARKET_LANGUAGES.get(country)
 
 
 def supported_countries() -> list:
-    """Posortowane kody znanych krajow (wbudowane + COUNTRY_LANGUAGES)."""
+    """Sorted codes of known countries (built-in + COUNTRY_LANGUAGES)."""
     return sorted(set(IKEA_MARKET_LANGUAGES) | set(COUNTRY_LANGUAGES))
 
 
@@ -839,8 +839,8 @@ def supported_countries_text() -> str:
 
 
 def parse_store_ref(text) -> "tuple | None":
-    """'294' -> (COUNTRY, '294'), 'de:324' albo 'DE 324' -> ('de', '324');
-    tekst w innym formacie -> None. Nie sprawdza, czy kraj jest znany."""
+    """'294' -> (COUNTRY, '294'), 'de:324' or 'DE 324' -> ('de', '324');
+    text in any other format -> None. Does not check whether the country is known."""
     match = STORE_REF_PATTERN.fullmatch(str(text).strip())
     if not match:
         return None
@@ -849,21 +849,21 @@ def parse_store_ref(text) -> "tuple | None":
 
 
 def store_key(country, store_id) -> str:
-    """Klucz sklepu w STORE_IDS (patrz opis sekcji)."""
+    """Store key in STORE_IDS (see the section description)."""
     country = str(country).lower()
     store_id = str(store_id)
     return store_id if country == COUNTRY else f"{country}:{store_id}"
 
 
 def store_ref_parts(ref) -> tuple:
-    """(kraj, numer) klucza z STORE_IDS; nietypowy wpis -> (COUNTRY, wpis)."""
+    """(country, number) of a STORE_IDS key; unusual entry -> (COUNTRY, entry)."""
     parsed = parse_store_ref(ref)
     return parsed if parsed is not None else (COUNTRY, str(ref))
 
 
 def canonical_store_ids(store_ids) -> list:
-    """Klucze sklepow w jednej postaci (np. 'PL:294' -> '294' przy
-    COUNTRY=pl), bez duplikatow, w tej samej kolejnosci."""
+    """Store keys in a single form (e.g. 'PL:294' -> '294' with
+    COUNTRY=pl), without duplicates, in the same order."""
     result = []
     for ref in store_ids:
         parsed = parse_store_ref(ref)
@@ -874,14 +874,14 @@ def canonical_store_ids(store_ids) -> list:
 
 
 def ikea_site_path(country) -> str:
-    """'pl/pl', 'de/de', 'ch/fr' - poczatek adresu strony IKEA kraju."""
+    """'pl/pl', 'de/de', 'ch/fr' - the start of the country's IKEA site address."""
     country = str(country).lower()
     return f"{country}/{market_language(country) or 'en'}"
 
 
 def second_hand_page_path(country) -> str:
-    """Sciezka strony second-hand po ikea.com/<kraj>/<jezyk>/ (patrz
-    SECOND_HAND_PAGE_PATHS); para kraj/jezyk ma pierwszenstwo przed krajem."""
+    """Path of the second-hand page after ikea.com/<country>/<language>/ (see
+    SECOND_HAND_PAGE_PATHS); a country/language pair takes precedence over the country."""
     country = str(country).lower()
     site = ikea_site_path(country)
     return (
@@ -892,22 +892,22 @@ def second_hand_page_path(country) -> str:
 
 
 def second_hand_page_url(country=None) -> str:
-    """Strona "Okazje na okraglo" (second-hand) danego kraju."""
+    """The "Okazje na okraglo" (second-hand) page of the given country."""
     country = country or COUNTRY
     return f"https://www.ikea.com/{ikea_site_path(country)}/{second_hand_page_path(country)}"
 
 
 def accept_language_header(country) -> str:
-    """Naglowek accept-language jak w przegladarce z danego kraju."""
+    """accept-language header like a browser from the given country sends."""
     country = str(country).lower()
     language = market_language(country) or "en"
     return f"{language}-{country.upper()},{language};q=0.8"
 
 
 def country_for_api_store_id(store_id) -> str:
-    """Kraj sklepu z odpowiedzi API (storeId to sam numer): wg STORE_IDS,
-    a gdy sklepu tam nie ma - COUNTRY. Numery sklepow IKEA sa unikalne
-    miedzy krajami, wiec numer wystarcza."""
+    """Country of a store from the API response (storeId is just the number):
+    from STORE_IDS, or COUNTRY when the store is not there. IKEA store numbers
+    are unique across countries, so the number is enough."""
     store_id = str(store_id)
     for ref in STORE_IDS:
         country, ref_id = store_ref_parts(ref)
@@ -917,7 +917,7 @@ def country_for_api_store_id(store_id) -> str:
 
 
 def same_store_number(a, b) -> bool:
-    """'066' i '66' to ten sam sklep (IKEA podaje niektore numery z zerami)."""
+    """'066' and '66' are the same store (IKEA gives some numbers with zeros)."""
     a, b = str(a), str(b)
     if a == b:
         return True
@@ -925,7 +925,7 @@ def same_store_number(a, b) -> bool:
 
 
 def store_key_for_api_store_id(store_id) -> str:
-    """Klucz z STORE_IDS dla numeru sklepu z API (patrz country_for_api_store_id())."""
+    """STORE_IDS key for a store number from the API (see country_for_api_store_id())."""
     for ref in STORE_IDS:
         if same_store_number(store_ref_parts(ref)[1], store_id):
             return str(ref)
@@ -933,7 +933,7 @@ def store_key_for_api_store_id(store_id) -> str:
 
 
 def max_price_for_currency(currency):
-    """Limit ceny dla waluty oferty: MAX_PRICE_<WALUTA>, a bez niego MAX_PRICE."""
+    """Price limit for the offer's currency: MAX_PRICE_<CURRENCY>, otherwise MAX_PRICE."""
     if currency is not None:
         limit = MAX_PRICE_BY_CURRENCY.get(str(currency).upper())
         if limit is not None:
@@ -950,20 +950,20 @@ def normalize_text(s: str) -> str:
     return without_marks.casefold()
 
 
-# ---------------- DYNAMICZNA LISTA (modyfikowana komendami z Telegrama) ----------------
+# ---------------- DYNAMIC LIST (modified by Telegram commands) ----------------
 
 def default_access_notification_state() -> dict:
-    """Pusty stan bloku 'ikea_access_notification'. pending_outage=True:
-    jeden w pelni zablokowany cykl (403/429 na wszystkich sklepach) bez
-    alertu, czeka na potwierdzenie kolejnym takim cyklem."""
+    """Empty state of the 'ikea_access_notification' block. pending_outage=True:
+    one fully blocked cycle (403/429 on all stores) without an alert,
+    waiting for confirmation by the next such cycle."""
     return {"outage_active": False, "last_status_code": None, "pending_outage": False}
 
 
 def migrate_access_notification_state(raw) -> dict:
-    """Uzupelnia brakujace pola bloku 'ikea_access_notification' z dysku,
-    zachowujac istniejace; niepoprawny wpis -> pusty stan. Brak
-    pending_outage -> False (outage_active=True znaczy, ze alert juz
-    wyslano, wiec nie ma czego potwierdzac)."""
+    """Fills in missing fields of the 'ikea_access_notification' block from disk,
+    keeping the existing ones; an invalid entry -> empty state. Missing
+    pending_outage -> False (outage_active=True means the alert was already
+    sent, so there is nothing to confirm)."""
     if not isinstance(raw, dict):
         return default_access_notification_state()
     return {
@@ -974,14 +974,14 @@ def migrate_access_notification_state(raw) -> dict:
 
 
 def default_blocking_backoff_state_dict() -> dict:
-    """Pusty stan bloku 'blocking_backoff' (harmonogram globalnego backoffu,
-    niezalezny od stanu alertu 'ikea_access_notification')."""
+    """Empty state of the 'blocking_backoff' block (global backoff schedule,
+    independent of the 'ikea_access_notification' alert state)."""
     return BackoffState().to_dict()
 
 
 def default_health_state() -> dict:
-    """Pusty stan bloku 'health' (alert o dluzszej awarii monitora,
-    niezalezny od alertu o dostepie 403/429)."""
+    """Empty state of the 'health' block (monitor failure alert for a longer
+    outage, independent of the 403/429 access alert)."""
     return {
         "consecutive_failed_cycles": 0,
         "alert_active": False,
@@ -991,15 +991,15 @@ def default_health_state() -> dict:
 
 
 def migrate_health_state(raw) -> dict:
-    """Odtwarza blok 'health' z JSON; niepoprawne pola -> wartosci domyslne.
-    alert_active tylko dla dokladnie true, zeby np. "false" nie wlaczylo
-    trwalego wyciszenia alertu."""
+    """Rebuilds the 'health' block from JSON; invalid fields -> default values.
+    alert_active only for exactly true, so that e.g. "false" does not turn on
+    permanent alert muting."""
     if not isinstance(raw, dict):
         return default_health_state()
     try:
         failed_cycles = int(raw.get("consecutive_failed_cycles") or 0)
     except (TypeError, ValueError, OverflowError):
-        # OverflowError: np. 1e999 z JSON to inf.
+        # OverflowError: e.g. 1e999 from JSON is inf.
         failed_cycles = 0
     last_error = raw.get("last_error")
     if not isinstance(last_error, str):
@@ -1020,10 +1020,10 @@ def migrate_health_state(raw) -> dict:
 
 
 def load_dynamic_state() -> dict:
-    """Wczytuje dynamiczny stan (slowa, numery, sklepy, alerty, backoff).
-    Pierwsze uruchomienie zasiewa go z .env; potem zrodlem prawdy jest plik
-    (zmieniany komendami Telegrama). Brakujace klucze starszych plikow sa
-    uzupelniane i zapisywane w miejscu, bez utraty danych."""
+    """Loads the dynamic state (keywords, numbers, stores, alerts, backoff).
+    The first run seeds it from .env; after that the file is the source of truth
+    (changed by Telegram commands). Missing keys of older files are filled in
+    and saved in place, without data loss."""
     if os.path.exists(DYNAMIC_STATE_FILE):
         with open(DYNAMIC_STATE_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
@@ -1075,16 +1075,16 @@ def load_dynamic_state() -> dict:
 
 
 def get_access_notification_state() -> dict:
-    """Blok 'ikea_access_notification' z DYNAMIC_STATE (albo pusty stan)."""
+    """The 'ikea_access_notification' block from DYNAMIC_STATE (or an empty state)."""
     return DYNAMIC_STATE.get("ikea_access_notification") or default_access_notification_state()
 
 
 def set_access_notification_state(
     outage_active: bool, last_status_code, pending_outage: bool = False
 ) -> None:
-    """Zapisuje stan alertu na dysk, zeby restart w trakcie blokady nie
-    powtorzyl alertu ani nie zgubil niepotwierdzonej porazki. Wolajacy
-    nigdy nie ustawia jednoczesnie pending_outage i outage_active."""
+    """Saves the alert state to disk so that a restart during a block neither
+    repeats the alert nor loses an unconfirmed failure. Callers never set
+    pending_outage and outage_active at the same time."""
     DYNAMIC_STATE["ikea_access_notification"] = {
         "outage_active": outage_active,
         "last_status_code": last_status_code,
@@ -1094,48 +1094,48 @@ def set_access_notification_state(
 
 
 def get_blocking_backoff_state() -> BackoffState:
-    """Trwaly stan globalnego backoffu ('blocking_backoff') jako BackoffState."""
+    """Persistent global backoff state ('blocking_backoff') as a BackoffState."""
     return BackoffState.from_dict(DYNAMIC_STATE.get("blocking_backoff"))
 
 
 def set_blocking_backoff_state(state: BackoffState) -> None:
-    """Zapisuje stan backoffu na dysk, zeby restart nie resetowal harmonogramu."""
+    """Saves the backoff state to disk so that a restart does not reset the schedule."""
     DYNAMIC_STATE["blocking_backoff"] = state.to_dict()
     save_dynamic_state(DYNAMIC_STATE)
 
 
 def get_health_state() -> dict:
-    """Kopia bloku 'health' z DYNAMIC_STATE (albo pusty stan)."""
+    """Copy of the 'health' block from DYNAMIC_STATE (or an empty state)."""
     return migrate_health_state(DYNAMIC_STATE.get("health"))
 
 
 def set_health_state(state: dict) -> None:
-    """Zapisuje blok 'health' na dysk, zeby restart nie zerowal licznika
-    nieudanych cykli ani nie powtarzal wyslanego alertu."""
+    """Saves the 'health' block to disk so that a restart neither resets the
+    failed cycle counter nor repeats an already sent alert."""
     DYNAMIC_STATE["health"] = migrate_health_state(state)
     save_dynamic_state(DYNAMIC_STATE)
 
 
 def get_last_check_started_at() -> "float | None":
-    """Start ostatniego prawdziwego sprawdzenia IKEA (czas scienny) albo None."""
+    """Start of the last real IKEA check (wall-clock time) or None."""
     return _finite_float_or_none(DYNAMIC_STATE.get("last_check_started_at"))
 
 
 def record_check_started(now=None) -> None:
-    """Zapisuje start prawdziwego sprawdzenia - minimalny odstep /sprawdz
-    obowiazuje tez miedzy uruchomieniami cron. Blad zapisu tylko w logu:
-    wartosc w pamieci i tak chroni ten proces."""
+    """Saves the start of a real check - the minimum /sprawdz interval
+    also applies between cron runs. A write error is only logged:
+    the in-memory value still protects this process."""
     DYNAMIC_STATE["last_check_started_at"] = time.time() if now is None else now
     try:
         save_dynamic_state(DYNAMIC_STATE)
     except OSError as exc:
-        log(f"Blad zapisu czasu startu sprawdzenia: {exception_text(exc)}", to_stderr=True)
+        log(f"ERROR saving check start time: {exception_text(exc)}", to_stderr=True)
 
 
 def atomic_write_json(path: str, data) -> None:
-    """Zapisuje data jako JSON atomowo: najpierw plik .tmp (z fsync), potem
-    os.replace(), wiec czytelnik widzi stary albo nowy plik w calosci, a
-    nagla utrata zasilania nie zostawia polowy zapisu."""
+    """Writes data as JSON atomically: first a .tmp file (with fsync), then
+    os.replace(), so a reader sees either the old or the new file in full, and
+    a sudden power loss does not leave a half-written file."""
     tmp_path = path + ".tmp"
     with open(tmp_path, "w", encoding="utf-8") as f:
         json.dump(data, f, ensure_ascii=False, indent=2)
@@ -1150,9 +1150,9 @@ def save_dynamic_state(state: dict) -> None:
 
 
 def compile_whole_word_patterns(normalized_terms) -> list:
-    """Wzorce 'calego slowa/frazy': tuz przed i tuz za dopasowaniem nie moze
-    byc litery ani cyfry ([^\\W_] to znak slowa bez '_'). Wnetrze frazy
-    wielowyrazowej porownywane doslownie."""
+    """'Whole word/phrase' patterns: right before and right after the match there
+    must be no letter or digit ([^\\W_] is a word character without '_'). The
+    inside of a multi-word phrase is compared literally."""
     return [
         re.compile(r"(?<![^\W_])" + re.escape(term) + r"(?![^\W_])")
         for term in normalized_terms
@@ -1160,17 +1160,17 @@ def compile_whole_word_patterns(normalized_terms) -> list:
 
 
 def refresh_normalized_terms() -> None:
-    """Wywolaj po kazdej zmianie SEARCH_TERMS przez komende Telegrama."""
+    """Call after every change of SEARCH_TERMS by a Telegram command."""
     global NORMALIZED_TERMS, WHOLE_WORD_TERM_PATTERNS
     NORMALIZED_TERMS = [normalize_text(t) for t in SEARCH_TERMS]
     WHOLE_WORD_TERM_PATTERNS = compile_whole_word_patterns(NORMALIZED_TERMS)
 
 
 def initialize_runtime() -> None:
-    """Start aplikacji: czyta .env, waliduje konfiguracje i kanaly
-    powiadomien, wczytuje dynamiczny stan i ustawia globalne ustawienia.
-    Wolana przez main() przed czymkolwiek innym; testy moga ja wolac z
-    wlasnym HOME. Kazde wywolanie buduje globale od zera (bez doklejania)."""
+    """Application startup: reads .env, validates the configuration and notification
+    channels, loads the dynamic state and sets the global settings.
+    Called by main() before anything else; tests may call it with their
+    own HOME. Every call builds the globals from scratch (no appending)."""
     global ENV
     global BASE_STORE_IDS, BASE_SEARCH_TERMS, BASE_SEARCH_ARTICLE_NUMBERS
     global MIN_DISCOUNT_PERCENT, MAX_PRICE, KEYWORDS_EXCLUDE, MATCH_WHOLE_WORDS
@@ -1186,11 +1186,11 @@ def initialize_runtime() -> None:
 
     ENV = load_env_file(CONFIG_FILE)
 
-    # Kraj przed sklepami: od niego zalezy znaczenie numeru bez przedrostka.
+    # Country before stores: it defines the meaning of a number without a prefix.
     COUNTRY_LANGUAGES = parse_country_languages(ENV.get("COUNTRY_LANGUAGES"))
     COUNTRY = parse_country(ENV.get("COUNTRY"))
 
-    # BASE_* tylko zasiewaja dynamiczny stan przy pierwszym uruchomieniu.
+    # BASE_* only seed the dynamic state on the first run.
     BASE_STORE_IDS = parse_store_ids_setting(ENV.get("STORE_IDS"))
     BASE_SEARCH_TERMS = parse_list(ENV.get("SEARCH_TERMS"), ["Stall"])
     BASE_SEARCH_ARTICLE_NUMBERS = normalize_article_numbers(
@@ -1231,7 +1231,7 @@ def initialize_runtime() -> None:
     )
     CHECK_HOURS = parse_check_hours(ENV.get("CHECK_HOURS"))
 
-    # Ma pierwszenstwo nad KNOWN_STORES (nowe sklepy bez zmiany kodu).
+    # Takes precedence over KNOWN_STORES (new stores without code changes).
     STORE_URL_SLUGS = parse_store_url_slugs(ENV.get("STORE_URL_SLUGS", ""), {})
 
     if SMTP_MODE == "gmail":
@@ -1249,7 +1249,7 @@ def initialize_runtime() -> None:
         EMAIL_FROM = SMTP_USER
         USE_AUTH = True
     elif SMTP_MODE == "exim":
-        # Przekazanie do lokalnego MTA, celowo bez uwierzytelniania.
+        # Hand-off to the local MTA, deliberately without authentication.
         SMTP_HOST = ENV.get("SMTP_HOST", "localhost")
         SMTP_PORT = 25
         SMTP_USER = None
@@ -1265,17 +1265,17 @@ def initialize_runtime() -> None:
         USE_AUTH = False
 
     EMAIL_ENABLED = SMTP_MODE != "disabled"
-    # Brak EMAIL_TO -> EMAIL_FROM (dla gmail/local587 to ta sama skrzynka).
+    # No EMAIL_TO -> EMAIL_FROM (for gmail/local587 it is the same mailbox).
     explicit_email_to = ENV.get("EMAIL_TO") or os.environ.get("EMAIL_TO")
     EMAIL_TO = explicit_email_to or EMAIL_FROM
 
-    # Dla exim EMAIL_FROM bywa placeholderem, wiec EMAIL_TO musi byc jawny.
+    # For exim EMAIL_FROM is often a placeholder, so EMAIL_TO must be explicit.
     email_to_for_validation = explicit_email_to if SMTP_MODE == "exim" else EMAIL_TO
 
     TELEGRAM_BOT_TOKEN = ENV.get("TELEGRAM_BOT_TOKEN") or os.environ.get("TELEGRAM_BOT_TOKEN")
     TELEGRAM_CHAT_ID = ENV.get("TELEGRAM_CHAT_ID") or os.environ.get("TELEGRAM_CHAT_ID")
     TELEGRAM_ENABLED = bool(TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID)
-    # Nazwa bota (getMe) moze sie zmienic razem z tokenem.
+    # The bot name (getMe) may change together with the token.
     TELEGRAM_BOT_USERNAME = None
 
     validate_notification_config(
@@ -1296,7 +1296,7 @@ def initialize_runtime() -> None:
     if isinstance(STORE_IDS, list):
         canonical = canonical_store_ids(STORE_IDS)
         if canonical != STORE_IDS:
-            # Np. 'PL:294' wpisane recznie w pliku - zapisujemy jedna postac.
+            # E.g. 'PL:294' typed by hand in the file - we save a single form.
             STORE_IDS = canonical
             DYNAMIC_STATE["store_ids"] = STORE_IDS
             save_dynamic_state(DYNAMIC_STATE)
@@ -1310,9 +1310,9 @@ def _strip_ikea_prefix(name: str) -> str:
 
 
 def store_display_name(store_id, country=None) -> str:
-    """Nazwa sklepu bez przedrostka "IKEA " albo "Sklep <numer>"; sklep spoza
-    COUNTRY dostaje kod kraju, np. "Berlin-Lichtenberg (DE)". store_id to
-    klucz z STORE_IDS ("de:324") albo numer z API razem z country."""
+    """Store name without the "IKEA " prefix, or "Sklep <number>"; a store outside
+    COUNTRY gets the country code, e.g. "Berlin-Lichtenberg (DE)". store_id is
+    a key from STORE_IDS ("de:324") or a number from the API together with country."""
     if country is None:
         country, number = store_ref_parts(store_id)
     else:
@@ -1328,17 +1328,17 @@ def store_display_name(store_id, country=None) -> str:
     return name
 
 
-# ---------------- LISTY SKLEPOW Z IKEA.COM ----------------
-# {kraj: {"fetched_at": czas, "stores": {numer: nazwa}}} - w pamieci i w
-# STORE_CATALOG_FILE. None = jeszcze nie wczytane z dysku.
+# ---------------- STORE LISTS FROM IKEA.COM ----------------
+# {country: {"fetched_at": time, "stores": {number: name}}} - in memory and in
+# STORE_CATALOG_FILE. None = not loaded from disk yet.
 STORE_CATALOG_CACHE = None
 
 
 def parse_store_catalog(data) -> dict:
-    """Lista sklepow z ikea.com -> {numer: nazwa}; pomija ukryte sklepy i
-    wpisy bez numeru albo nazwy. Inny format niz lista -> ValueError."""
+    """Store list from ikea.com -> {number: name}; skips hidden stores and
+    entries without a number or name. Any format other than a list -> ValueError."""
     if not isinstance(data, list):
-        raise ValueError("lista sklepow nie jest tablica JSON")
+        raise ValueError("store list is not a JSON array")
     stores = {}
     for raw in data:
         if not isinstance(raw, dict) or raw.get("hideStore") is True:
@@ -1361,8 +1361,8 @@ def parse_store_catalog(data) -> dict:
 
 
 def load_store_catalog_cache() -> dict:
-    """STORE_CATALOG_FILE w pamieci (wczytany raz); nieczytelny plik albo
-    zle wpisy sa pomijane - lista zostanie pobrana ponownie."""
+    """STORE_CATALOG_FILE in memory (loaded once); an unreadable file or
+    bad entries are skipped - the list will be fetched again."""
     global STORE_CATALOG_CACHE
     if STORE_CATALOG_CACHE is not None:
         return STORE_CATALOG_CACHE
@@ -1373,7 +1373,7 @@ def load_store_catalog_cache() -> dict:
     except FileNotFoundError:
         data = {}
     except (OSError, ValueError) as exc:
-        log(f"Blad odczytu {STORE_CATALOG_FILE}: {exception_text(exc)}", to_stderr=True)
+        log(f"Error reading {STORE_CATALOG_FILE}: {exception_text(exc)}", to_stderr=True)
         data = {}
     if isinstance(data, dict):
         for country, entry in data.items():
@@ -1392,14 +1392,14 @@ def load_store_catalog_cache() -> dict:
 
 
 def cached_store_catalog(country) -> "dict | None":
-    """Zapisana lista sklepow kraju (bez wzgledu na wiek) albo None."""
+    """Saved store list of the country (regardless of age) or None."""
     entry = load_store_catalog_cache().get(str(country).lower())
     return entry["stores"] if entry else None
 
 
 def fetch_store_catalog(country) -> dict:
-    """Pobiera liste sklepow kraju z ikea.com (osobna, krotka sesja). Blad
-    HTTP, zly format albo pusta lista -> RuntimeError."""
+    """Fetches the country's store list from ikea.com (separate, short session).
+    HTTP error, bad format or empty list -> RuntimeError."""
     url = STORE_CATALOG_URL.format(
         country=country, language=market_language(country) or "en"
     )
@@ -1411,23 +1411,23 @@ def fetch_store_catalog(country) -> dict:
     with new_http_session() as session:
         resp = session.get(url, headers=headers, timeout=REQUEST_TIMEOUT)
     if resp.status_code != 200:
-        raise RuntimeError(f"lista sklepow IKEA ({country.upper()}): HTTP {resp.status_code}")
+        raise RuntimeError(f"IKEA store list ({country.upper()}): HTTP {resp.status_code}")
     try:
         stores = parse_store_catalog(resp.json())
     except ValueError as exc:
         raise RuntimeError(
-            f"lista sklepow IKEA ({country.upper()}): {exception_text(exc)}"
+            f"IKEA store list ({country.upper()}): {exception_text(exc)}"
         ) from None
     if not stores:
-        raise RuntimeError(f"lista sklepow IKEA ({country.upper()}) jest pusta")
+        raise RuntimeError(f"IKEA store list ({country.upper()}) is empty")
     return stores
 
 
 def get_store_catalog(country, now=None) -> tuple:
-    """(sklepy, blad): lista sklepow kraju z pamieci, gdy ma mniej niz
-    STORE_CATALOG_MAX_AGE_SECONDS, inaczej pobrana z ikea.com i zapisana.
-    Gdy pobranie sie nie uda (albo trwa backoff po 403/429 - wtedy bez
-    zapytania), zwraca starsza zapisana liste albo None i opis bledu."""
+    """(stores, error): the country's store list from memory if it is younger
+    than STORE_CATALOG_MAX_AGE_SECONDS, otherwise fetched from ikea.com and saved.
+    If fetching fails (or a backoff after 403/429 is active - then no
+    request is made), returns the older saved list or None and an error description."""
     country = str(country).lower()
     now = time.time() if now is None else now
     cache = load_store_catalog_cache()
@@ -1440,28 +1440,28 @@ def get_store_catalog(country, now=None) -> tuple:
     try:
         stores = fetch_store_catalog(country)
     except Exception as exc:
-        log(f"Nie udalo sie pobrac listy sklepow ({country}): {exception_text(exc)}", to_stderr=True)
+        log(f"Failed to fetch the store list ({country}): {exception_text(exc)}", to_stderr=True)
         return stale, sanitize_error_description(exception_text(exc))
     cache[country] = {"fetched_at": now, "stores": stores}
     try:
         atomic_write_json(STORE_CATALOG_FILE, cache)
     except OSError as exc:
-        log(f"Blad zapisu {STORE_CATALOG_FILE}: {exception_text(exc)}", to_stderr=True)
+        log(f"Error writing {STORE_CATALOG_FILE}: {exception_text(exc)}", to_stderr=True)
     return stores, None
 
 
-# ---------------- SESJA HTTP (impersonate + naglowki) ----------------
+# ---------------- HTTP SESSION (impersonate + headers) ----------------
 
-# Sesja biezacego sprawdzenia - ustawia ja i zamyka fetch_all_offers().
+# Session of the current check - set and closed by fetch_all_offers().
 CURRENT_HTTP_SESSION = None
 
 
 def new_http_session():
-    """Nowa sesja curl_cffi z impersonacja Chrome i naglowkami zapytania.
-    Wszystkie strony wszystkich sklepow jednego cyklu ida jedna sesja: jedno
-    polaczenie TLS i wspolne cookies, jak w przegladarce. Kazdy cykl dostaje
-    nowa sesje, wiec cookies z odrzuconego zapytania nie przechodza do
-    nastepnego cyklu."""
+    """New curl_cffi session with Chrome impersonation and request headers.
+    All pages of all stores in one cycle go through one session: one
+    TLS connection and shared cookies, like in a browser. Each cycle gets
+    a new session, so cookies from a rejected request do not carry over to
+    the next cycle."""
     return requests.Session(impersonate=IMPERSONATE_TARGET, headers=REQUEST_HEADERS)
 
 
@@ -1476,10 +1476,10 @@ def dump_raw(data) -> None:
 
 
 class BlockedByServerError(RuntimeError):
-    """HTTP 403/429 (blokada/rate limit). Nie jest ponawiany w
-    fetch_page_with_retry(), tylko konczy pobieranie, a cykl reaguje
-    globalnym backoffem. retry_after_seconds to sparsowany naglowek
-    Retry-After od serwera (None, gdy brak lub niepoprawny)."""
+    """HTTP 403/429 (block/rate limit). It is not retried in
+    fetch_page_with_retry(); it only ends fetching, and the cycle reacts
+    with a global backoff. retry_after_seconds is the parsed Retry-After
+    header from the server (None if missing or invalid)."""
 
     def __init__(self, status_code: int, message: str, retry_after_seconds: "float | None" = None):
         super().__init__(message)
@@ -1488,16 +1488,16 @@ class BlockedByServerError(RuntimeError):
 
 
 def parse_retry_after_header(raw_value) -> "float | None":
-    """Parsuje Retry-After (RFC 9110): sekundy albo data HTTP. Wartosc
-    bledna, pusta, ujemna lub przeszla -> None. Nigdy nie rzuca, zeby nie
-    przerwac obslugi 403/429."""
+    """Parses Retry-After (RFC 9110): seconds or an HTTP date. An invalid,
+    empty, negative or past value -> None. Never raises, so as not to
+    interrupt 403/429 handling."""
     if raw_value is None:
         return None
     value = str(raw_value).strip()
     if not value:
         return None
 
-    # Format 1: liczba sekund.
+    # Format 1: number of seconds.
     try:
         seconds = float(value)
     except ValueError:
@@ -1507,7 +1507,7 @@ def parse_retry_after_header(raw_value) -> "float | None":
             return seconds
         return None
 
-    # Format 2: data HTTP.
+    # Format 2: HTTP date.
     try:
         target_dt = parsedate_to_datetime(value)
     except (TypeError, ValueError):
@@ -1524,13 +1524,13 @@ def parse_retry_after_header(raw_value) -> "float | None":
 
 
 def fetch_page_with_retry(store_id: str, page: int) -> dict:
-    """Jedna strona ofert sklepu przez sesje biezacego cyklu (patrz
-    fetch_all_offers() i new_http_session()). store_id to klucz z STORE_IDS
-    ("294" albo "de:324"): do API idzie sam numer i jezyk kraju sklepu."""
+    """One page of a store's offers via the current cycle's session (see
+    fetch_all_offers() and new_http_session()). store_id is a key from STORE_IDS
+    ("294" or "de:324"): the API gets only the number and the store country's language."""
     session = CURRENT_HTTP_SESSION
     if session is None:
         raise RuntimeError(
-            "Brak sesji HTTP - fetch_page_with_retry() dziala tylko w ramach "
+            "No HTTP session - fetch_page_with_retry() works only within "
             "fetch_all_offers()."
         )
     country, number = store_ref_parts(store_id)
@@ -1543,7 +1543,7 @@ def fetch_page_with_retry(store_id: str, page: int) -> dict:
     request_kwargs = {"params": params, "timeout": REQUEST_TIMEOUT}
     accept_language = accept_language_header(country)
     if accept_language != REQUEST_HEADERS["accept-language"]:
-        # Naglowki sa na sesji; dla sklepu z innego kraju zmieniamy tylko jezyk.
+        # Headers are set on the session; for a store in another country only the language changes.
         request_kwargs["headers"] = {"accept-language": accept_language}
 
     last_error = None
@@ -1556,26 +1556,26 @@ def fetch_page_with_retry(store_id: str, page: int) -> dict:
             if resp.status_code == 200:
                 return resp.json()
             if resp.status_code in BLOCKING_STATUS_CODES:
-                # Bez ponawiania w miejscu (patrz BlockedByServerError).
+                # No immediate retry (see BlockedByServerError).
                 retry_after = parse_retry_after_header(resp.headers.get("retry-after"))
                 raise BlockedByServerError(
                     resp.status_code,
-                    f"HTTP {resp.status_code} (sklep {store_id}, strona {page}): {resp.text[:300]}",
+                    f"HTTP {resp.status_code} (store {store_id}, page {page}): {resp.text[:300]}",
                     retry_after_seconds=retry_after,
                 )
             if resp.status_code not in RETRYABLE_STATUS_CODES:
                 raise RuntimeError(
-                    f"HTTP {resp.status_code} (sklep {store_id}, strona {page}): {resp.text[:300]}"
+                    f"HTTP {resp.status_code} (store {store_id}, page {page}): {resp.text[:300]}"
                 )
-            last_error = RuntimeError(f"HTTP {resp.status_code}, probuje dalej")
+            last_error = RuntimeError(f"HTTP {resp.status_code}, retrying")
 
         if attempt < MAX_RETRIES:
             delay = RETRY_BASE_DELAY * (2 ** attempt) + random.uniform(0, 1)
             time.sleep(delay)
 
     raise RuntimeError(
-        f"Nie udalo sie pobrac danych po {MAX_RETRIES + 1} probach "
-        f"(sklep {store_id}, strona {page}): {last_error}"
+        f"Failed to fetch data after {MAX_RETRIES + 1} attempts "
+        f"(store {store_id}, page {page}): {last_error}"
     )
 
 
@@ -1588,30 +1588,30 @@ def fetch_store_offers(store_id: str) -> list:
         data = fetch_page_with_retry(store_id, page)
 
         if not isinstance(data, dict):
-            raise RuntimeError(f"Odpowiedz JSON nie jest obiektem (sklep {store_id}, strona {page}).")
+            raise RuntimeError(f"JSON response is not an object (store {store_id}, page {page}).")
 
         content = data.get("content")
         if not isinstance(content, list):
             raise RuntimeError(
-                f"Brak listy 'content' (sklep {store_id}, strona {page}). "
-                f"Klucze: {list(data.keys())[:20]}"
+                f"Missing 'content' list (store {store_id}, page {page}). "
+                f"Keys: {list(data.keys())[:20]}"
             )
 
-        # Zrzut przed kontrola formatu - przy zmianie API jest wtedy co
-        # obejrzec w RAW_DUMP_FILE.
+        # Dump before the format check - so after an API change there is
+        # something to inspect in RAW_DUMP_FILE.
         if page == 0:
             meta = {k: v for k, v in data.items() if k != "content"}
             dump_raw({"store_id": store_id, "page0_metadata": meta, "content": content})
 
-        # Zmiana schematu (np. inne nazwy pol) bez tego dalaby po cichu zero
-        # dopasowan; jako blad sklepu trafia do alertu o awarii monitora.
+        # Without this, a schema change (e.g. different field names) would silently
+        # give zero matches; as a store error it reaches the monitor failure alert.
         if content and not any(_looks_like_api_product(item) for item in content):
             first = content[0]
             first_keys = list(first.keys())[:10] if isinstance(first, dict) else type(first).__name__
             raise RuntimeError(
-                f"Nieoczekiwany format odpowiedzi API (sklep {store_id}, strona {page}): "
-                "zaden element 'content' nie ma pola 'title' i listy 'offers'. "
-                f"Klucze pierwszego elementu: {first_keys}"
+                f"Unexpected API response format (store {store_id}, page {page}): "
+                "no 'content' element has a 'title' field and an 'offers' list. "
+                f"Keys of the first element: {first_keys}"
             )
 
         all_content.extend(content)
@@ -1628,11 +1628,11 @@ def fetch_store_offers(store_id: str) -> list:
         page += 1
 
     if page >= MAX_PAGES:
-        # Petla doszla do limitu bez sygnalu konca od API.
+        # The loop hit the limit without an end signal from the API.
         log(
-            f"UWAGA: sklep {store_id}: osiagnieto limit MAX_PAGES={MAX_PAGES} stron, "
-            f"a API wskazuje kolejne (last={is_last}, totalPages={total_pages}) - "
-            "wyniki sa niepelne.",
+            f"WARNING: store {store_id}: reached the MAX_PAGES={MAX_PAGES} page limit, "
+            f"but the API indicates more (last={is_last}, totalPages={total_pages}) - "
+            "results are incomplete.",
             to_stderr=True,
         )
 
@@ -1640,14 +1640,14 @@ def fetch_store_offers(store_id: str) -> list:
 
 
 def _looks_like_api_product(item) -> bool:
-    """Element 'content' w znanym formacie: slownik z 'title' i lista 'offers'."""
+    """A 'content' element in the known format: a dict with 'title' and an 'offers' list."""
     return isinstance(item, dict) and "title" in item and isinstance(item.get("offers"), list)
 
 
 def fetch_all_offers() -> tuple:
-    """Pobiera oferty ze wszystkich STORE_IDS; blad jednego sklepu nie
-    przerywa cyklu. Zwraca (content, store_errors), gdzie store_errors to
-    {store_id: wyjatek} - oryginalne wyjatki, zeby rozpoznac 403/429."""
+    """Fetches offers from all STORE_IDS; an error in one store does not
+    interrupt the cycle. Returns (content, store_errors), where store_errors is
+    {store_id: exception} - the original exceptions, to recognise 403/429."""
     global CURRENT_HTTP_SESSION
     all_content = []
     store_errors = {}
@@ -1662,11 +1662,11 @@ def fetch_all_offers() -> tuple:
                     if store_content:
                         stores_with_offers.append(store_id)
                 except Exception as exc:
-                    log(f"Blad pobierania sklepu {store_id}: {exc}", to_stderr=True)
+                    log(f"Error fetching store {store_id}: {exc}", to_stderr=True)
                     store_errors[store_id] = exc
                 if i < len(STORE_IDS) - 1:
                     time.sleep(random.uniform(*STORE_JITTER_RANGE))
-            # Tylko gdy IKEA nie blokuje - inaczej kolejne zapytania pogarszaja sprawe.
+            # Only when IKEA is not blocking - otherwise more requests make things worse.
             if not any(isinstance(exc, BlockedByServerError) for exc in store_errors.values()):
                 learn_store_slugs(stores_with_offers)
         finally:
@@ -1674,14 +1674,14 @@ def fetch_all_offers() -> tuple:
     return all_content, store_errors
 
 
-# ---------------- SLUGI SKLEPOW Z API (linki rezerwacji) ----------------
-# {klucz sklepu: {"slug": slug albo None, "checked_at": czas}} - w pamieci
-# i w STORE_SLUGS_FILE. None = jeszcze nie wczytane z dysku.
+# ---------------- STORE SLUGS FROM THE API (reservation links) ----------------
+# {store key: {"slug": slug or None, "checked_at": time}} - in memory
+# and in STORE_SLUGS_FILE. None = not loaded from disk yet.
 STORE_SLUG_CACHE = None
 
 
 def load_store_slug_cache() -> dict:
-    """STORE_SLUGS_FILE w pamieci (wczytany raz); zle wpisy sa pomijane."""
+    """STORE_SLUGS_FILE in memory (loaded once); bad entries are skipped."""
     global STORE_SLUG_CACHE
     if STORE_SLUG_CACHE is not None:
         return STORE_SLUG_CACHE
@@ -1692,7 +1692,7 @@ def load_store_slug_cache() -> dict:
     except FileNotFoundError:
         data = {}
     except (OSError, ValueError) as exc:
-        log(f"Blad odczytu {STORE_SLUGS_FILE}: {exception_text(exc)}", to_stderr=True)
+        log(f"Error reading {STORE_SLUGS_FILE}: {exception_text(exc)}", to_stderr=True)
         data = {}
     if isinstance(data, dict):
         for key, entry in data.items():
@@ -1713,8 +1713,8 @@ def learned_store_slug(key) -> "str | None":
 
 
 def store_needs_slug_lookup(key, now=None) -> bool:
-    """Czy trzeba poznac slug sklepu z API: brak go w STORE_URL_SLUGS, na
-    wbudowanej liscie i w STORE_SLUGS_FILE, a ostatnia proba byla dawno."""
+    """Whether the store slug must be learned from the API: it is missing from
+    STORE_URL_SLUGS, the built-in list and STORE_SLUGS_FILE, and the last attempt was long ago."""
     country, number = store_ref_parts(key)
     if resolve_store_slug(number, country):
         return False
@@ -1726,8 +1726,8 @@ def store_needs_slug_lookup(key, now=None) -> bool:
 
 
 def extract_store_slug(data) -> "str | None":
-    """Slug sklepu z pierwszego linku oferty w odpowiedzi OFFERS_PUBLIC_URL
-    (bez kodowania %, np. 'wrocław'); brak linku -> None."""
+    """Store slug from the first offer link in the OFFERS_PUBLIC_URL response
+    (without % encoding, e.g. 'wrocław'); no link -> None."""
     content = data.get("content") if isinstance(data, dict) else None
     if not isinstance(content, list):
         return None
@@ -1744,11 +1744,11 @@ def extract_store_slug(data) -> "str | None":
 
 
 def fetch_store_slug(key) -> "str | None":
-    """Jedno zapytanie do OFFERS_PUBLIC_URL przez sesje biezacego cyklu.
-    Blad HTTP albo polaczenia -> RuntimeError."""
+    """One request to OFFERS_PUBLIC_URL via the current cycle's session.
+    HTTP or connection error -> RuntimeError."""
     session = CURRENT_HTTP_SESSION
     if session is None:
-        raise RuntimeError("Brak sesji HTTP - fetch_store_slug() dziala tylko w ramach fetch_all_offers().")
+        raise RuntimeError("No HTTP session - fetch_store_slug() works only within fetch_all_offers().")
     country, number = store_ref_parts(key)
     url = OFFERS_PUBLIC_URL.format(country=country, language=market_language(country) or "en")
     kwargs = {"params": {"size": "5", "stores": number, "page": "0"}, "timeout": REQUEST_TIMEOUT}
@@ -1762,10 +1762,10 @@ def fetch_store_slug(key) -> "str | None":
 
 
 def learn_store_slugs(store_keys, now=None) -> None:
-    """Poznaje slugi sklepow (z ofertami w tym cyklu), ktorych skrypt jeszcze
-    nie zna, i zapisuje je w STORE_SLUGS_FILE. Dodatek do linkow: blad jest
-    tylko logowany, przerywa dalsze proby w tym cyklu i nie wplywa na wynik
-    sprawdzenia ofert."""
+    """Learns the slugs of stores (with offers in this cycle) that the script
+    does not know yet, and saves them in STORE_SLUGS_FILE. An add-on for links: an error is
+    only logged, stops further attempts in this cycle and does not affect the
+    result of the offer check."""
     now = time.time() if now is None else now
     pending = [key for key in store_keys if store_needs_slug_lookup(key, now)]
     if not pending:
@@ -1777,22 +1777,22 @@ def learn_store_slugs(store_keys, now=None) -> None:
             slug = fetch_store_slug(key)
         except Exception as exc:
             log(
-                f"Nie udalo sie poznac adresu sklepu {key} dla linkow rezerwacji: "
-                f"{exception_text(exc)} - sprobuje w kolejnym cyklu.",
+                f"Failed to learn the address of store {key} for reservation links: "
+                f"{exception_text(exc)} - will retry in the next cycle.",
                 to_stderr=True,
             )
             break
         cache[str(key)] = {"slug": slug, "checked_at": now}
         if slug:
-            log(f"Sklep {key}: adres dla linkow rezerwacji '{slug}'.")
+            log(f"Store {key}: address for reservation links '{slug}'.")
     try:
         atomic_write_json(STORE_SLUGS_FILE, cache)
     except OSError as exc:
-        log(f"Blad zapisu {STORE_SLUGS_FILE}: {exception_text(exc)}", to_stderr=True)
+        log(f"Error writing {STORE_SLUGS_FILE}: {exception_text(exc)}", to_stderr=True)
 
 
 def product_matches_text(product: dict) -> bool:
-    """Dopasowanie po slowach kluczowych (tytul + opis)."""
+    """Match by keywords (title + description)."""
     haystack = normalize_text(f"{product.get('title', '')} {product.get('description', '')}")
     if MATCH_WHOLE_WORDS:
         return any(pattern.search(haystack) for pattern in WHOLE_WORD_TERM_PATTERNS)
@@ -1800,7 +1800,7 @@ def product_matches_text(product: dict) -> bool:
 
 
 def product_matches_article_number(product: dict) -> bool:
-    """Dopasowanie po numerze artykulu z SEARCH_ARTICLE_NUMBERS."""
+    """Match by article number from SEARCH_ARTICLE_NUMBERS."""
     raw_article_numbers = product.get("articleNumbers") or []
     normalized_article_numbers = {normalize_article_number(an) for an in raw_article_numbers}
     return any(an in normalized_article_numbers for an in SEARCH_ARTICLE_NUMBERS)
@@ -1818,9 +1818,9 @@ def product_excluded(product: dict) -> bool:
 
 
 def resolve_store_slug(store_id, country=None) -> str | None:
-    """Slug sklepu dla linku rezerwacji; STORE_URL_SLUGS ma pierwszenstwo,
-    potem wbudowana lista kraju (BUILTIN_STORES, na razie tylko Polska),
-    na koncu slug poznany z API (learn_store_slugs())."""
+    """Store slug for the reservation link; STORE_URL_SLUGS takes precedence,
+    then the country's built-in list (BUILTIN_STORES, for now only Poland),
+    and finally the slug learned from the API (learn_store_slugs())."""
     country = COUNTRY if country is None else str(country).lower()
     key = store_key(country, store_id)
     slug = STORE_URL_SLUGS.get(key)
@@ -1829,15 +1829,15 @@ def resolve_store_slug(store_id, country=None) -> str | None:
     info = BUILTIN_STORES.get(country, {}).get(str(store_id))
     if info:
         return info["slug"]
-    # API moze podac numer bez zer wiodacych ('66' zamiast '066').
+    # The API may return the number without leading zeros ('66' instead of '066').
     return learned_store_slug(key) or learned_store_slug(store_key_for_api_store_id(store_id))
 
 
 def build_offer_reservation_link(store_id, offer_number, country=None) -> str | None:
-    """Link do oferty: <second_hand_page_url()>#/<slug>/<offerNumber>.
-    "+" (separator spacji w slugu) zostaje niezakodowany, polskie znaki sa
-    kodowane. Bez offer_number lub sluga -> None (zamiast mylacego linku).
-    store_id to numer sklepu z API, country - jego kraj (domyslnie COUNTRY)."""
+    """Link to the offer: <second_hand_page_url()>#/<slug>/<offerNumber>.
+    "+" (space separator in the slug) stays unencoded, Polish characters are
+    encoded. No offer_number or slug -> None (instead of a misleading link).
+    store_id is the store number from the API, country - its country (default COUNTRY)."""
     if not offer_number:
         return None
     country = COUNTRY if country is None else str(country).lower()
@@ -1850,7 +1850,7 @@ def build_offer_reservation_link(store_id, offer_number, country=None) -> str | 
 
 
 def offer_country(offer: dict) -> str:
-    """Kraj oferty; oferty zapisane przez starsza wersje (bez pola) - COUNTRY."""
+    """Country of the offer; offers saved by an older version (without the field) - COUNTRY."""
     country = offer.get("country")
     if isinstance(country, str) and COUNTRY_CODE_PATTERN.fullmatch(country):
         return country.lower()
@@ -1858,7 +1858,7 @@ def offer_country(offer: dict) -> str:
 
 
 def offer_store_name(offer: dict) -> str:
-    """Nazwa sklepu oferty (albo wspolnych pol grupy ofert)."""
+    """Store name of the offer (or of the shared fields of an offer group)."""
     return store_display_name(offer.get("store_id"), offer_country(offer))
 
 
@@ -1871,8 +1871,8 @@ def calc_discount_percent(price, original_price):
 def flatten_matching_offers(content: list) -> list:
     result = []
     for product in content:
-        # Numer artykulu wpisuje sie swiadomie, wiec KEYWORDS_EXCLUDE (sito na
-        # przypadkowe trafienia slow kluczowych) go nie dotyczy.
+        # An article number is entered deliberately, so KEYWORDS_EXCLUDE (a filter for
+        # accidental keyword hits) does not apply to it.
         if not product_matches_article_number(product):
             if product_excluded(product) or not product_matches_text(product):
                 continue
@@ -1920,8 +1920,8 @@ def flatten_matching_offers(content: list) -> list:
 
 
 def _offer_group_key(o: dict) -> tuple:
-    """Oferty sa w jednej grupie tylko przy identycznych wszystkich polach
-    wspolnych. article_numbers sortowane, bo kolejnosc z API bywa rozna."""
+    """Offers are in one group only if all shared fields are identical.
+    article_numbers is sorted, because the order from the API may vary."""
     an = tuple(sorted(o.get("article_numbers") or []))
     return (
         o.get("title"),
@@ -1942,8 +1942,8 @@ def _offer_group_key(o: dict) -> tuple:
 
 
 def group_offers_for_notification(offers: list) -> list:
-    """Grupuje oferty (tylko na potrzeby tresci powiadomienia), zachowujac
-    kolejnosc. Zwraca liste {"shared": {wspolne pola}, "items": [{offer_uuid,
+    """Groups offers (only for the notification text), preserving
+    order. Returns a list of {"shared": {shared fields}, "items": [{offer_uuid,
     offer_number, reservation_link}, ...]}."""
     groups: dict = {}
     for o in offers:
@@ -1977,9 +1977,9 @@ def group_offers_for_notification(offers: list) -> list:
 
 
 def load_seen_state() -> dict:
-    """Stan dostawy ofert per kanal: 'seen' (UUID dostarczone wszystkimi
-    aktywnymi kanalami) i 'pending' ({uuid: [kanaly, ktore juz
-    dostarczyly]}). Stary plik bez 'pending' -> pusty slownik."""
+    """Per-channel offer delivery state: 'seen' (UUIDs delivered by all
+    active channels) and 'pending' ({uuid: [channels that have already
+    delivered]}). Old file without 'pending' -> empty dict."""
     if not os.path.exists(STATE_FILE):
         return {"seen": set(), "pending": {}}
     with open(STATE_FILE, "r", encoding="utf-8") as f:
@@ -1994,12 +1994,12 @@ def load_seen_state() -> dict:
 
 
 def save_seen_state(seen: set, pending: dict) -> None:
-    """Atomowo zapisuje 'seen' i 'pending'."""
+    """Atomically saves 'seen' and 'pending'."""
     _write_seen_state(seen, pending)
 
 
 def _write_seen_state(seen: set, pending: dict) -> None:
-    """Atomowy zapis (patrz atomic_write_json()); pusty pending jest pomijany."""
+    """Atomic write (see atomic_write_json()); an empty pending is omitted."""
     payload = {"seen": sorted(seen)}
     if pending:
         payload["pending"] = {
@@ -2009,7 +2009,7 @@ def _write_seen_state(seen: set, pending: dict) -> None:
     atomic_write_json(STATE_FILE, payload)
 
 
-# Pola oferty w LAST_MATCHES_FILE - tylko to, czego potrzebuje /oferty.
+# Offer fields in LAST_MATCHES_FILE - only what /oferty needs.
 LAST_MATCHES_TEXT_FIELDS = (
     "title", "description", "currency", "condition", "store_id",
     "offer_number", "reservation_link", "offer_uuid", "country",
@@ -2018,8 +2018,8 @@ LAST_MATCHES_NUMBER_FIELDS = ("price", "original_price", "discount_percent")
 
 
 def save_last_matches(matching_offers: list, incomplete_store_ids, checked_at: float) -> None:
-    """Atomowy zapis dopasowan ostatniego sprawdzenia; incomplete_store_ids
-    to sklepy, ktorych w tym cyklu nie udalo sie pobrac."""
+    """Atomic write of the last check's matches; incomplete_store_ids
+    are the stores that could not be fetched in this cycle."""
     fields = LAST_MATCHES_TEXT_FIELDS + LAST_MATCHES_NUMBER_FIELDS
     payload = {
         "checked_at": checked_at,
@@ -2030,9 +2030,9 @@ def save_last_matches(matching_offers: list, incomplete_store_ids, checked_at: f
 
 
 def _sanitize_last_match_offer(raw: dict) -> dict:
-    """Oferta z LAST_MATCHES_FILE z bezpiecznymi typami: tekst albo None,
-    skonczona liczba albo None - zeby reczna edycja pliku nie wstrzyknela
-    HTML ani nie wywrocila /oferty."""
+    """Offer from LAST_MATCHES_FILE with safe types: text or None,
+    a finite number or None - so that manual editing of the file cannot inject
+    HTML or break /oferty."""
     offer = {}
     for field in LAST_MATCHES_TEXT_FIELDS:
         value = raw.get(field)
@@ -2049,14 +2049,14 @@ def _sanitize_last_match_offer(raw: dict) -> dict:
 
 
 def load_last_matches() -> "dict | None":
-    """Zapisane dopasowania albo None, gdy pliku nie ma. Nieczytelny plik ->
-    OSError/ValueError; niepoprawne pola sa pomijane albo zerowane."""
+    """Saved matches or None if the file does not exist. Unreadable file ->
+    OSError/ValueError; invalid fields are skipped or reset."""
     if not os.path.exists(LAST_MATCHES_FILE):
         return None
     with open(LAST_MATCHES_FILE, "r", encoding="utf-8") as f:
         data = json.load(f)
     if not isinstance(data, dict):
-        raise ValueError("plik nie zawiera obiektu JSON")
+        raise ValueError("file does not contain a JSON object")
     raw_offers = data.get("offers")
     raw_incomplete = data.get("incomplete_store_ids")
     return {
@@ -2073,19 +2073,19 @@ def load_last_matches() -> "dict | None":
 
 
 def record_last_matches(matching_offers: list, incomplete_store_ids) -> None:
-    """Zapis dopasowan z cyklu; blad tylko w logu - /oferty to dodatek, nie
-    moze zmienic kodu wyjscia ani wyniku cyklu dla bloku 'health'."""
+    """Saves the cycle's matches; an error goes only to the log - /oferty is an add-on and
+    must not change the exit code or the cycle result for the 'health' block."""
     try:
         save_last_matches(matching_offers, incomplete_store_ids, time.time())
     except Exception as exc:
         log(
-            f"Blad zapisu ostatnich dopasowan ({LAST_MATCHES_FILE}): {exception_text(exc)}",
+            f"Error saving the last matches ({LAST_MATCHES_FILE}): {exception_text(exc)}",
             to_stderr=True,
         )
 
 
 def format_offer_group_email(group: dict) -> str:
-    """Formatuje grupe ofert dla e-maila: wspolny opis + lista egzemplarzy."""
+    """Formats an offer group for e-mail: shared description + list of items."""
     s = group["shared"]
     discount_txt = f"{s['discount_percent']}%" if s.get("discount_percent") is not None else "n/d"
     lines = [
@@ -2120,8 +2120,8 @@ def format_offer_group_email(group: dict) -> str:
 
 
 def deliver_email_message(subject: str, body: str) -> None:
-    """Wysyla jedna wiadomosc tekstowa przez skonfigurowany SMTP (wspolne dla
-    powiadomien o ofertach i alertow o dostepie)."""
+    """Sends a single plain-text message via the configured SMTP (shared by
+    offer notifications and access alerts)."""
     msg = EmailMessage()
     msg["Subject"] = subject
     msg["From"] = EMAIL_FROM
@@ -2167,14 +2167,14 @@ def escape_html(text: str) -> str:
 
 
 def escape_html_attr(text: str) -> str:
-    """Jak escape_html(), ale dodatkowo escapuje cudzyslowy - do uzycia w
-    atrybutach HTML (np. href="...")."""
+    """Like escape_html(), but also escapes quotes - for use in HTML
+    attributes (e.g. href="...")."""
     return escape_html(text).replace('"', "&quot;").replace("'", "&#39;")
 
 
 def _safe_truncate_html(raw_text: str, max_escaped_len: int) -> str:
-    """Skraca surowy tekst tak, by po escape_html() (z '…') miescil sie w
-    max_escaped_len. Ciecie przed escapowaniem nie przetnie encji ani tagu."""
+    """Truncates raw text so that after escape_html() (with '…') it fits in
+    max_escaped_len. Cutting before escaping never splits an entity or tag."""
     if not raw_text or max_escaped_len <= 0:
         return ""
 
@@ -2189,7 +2189,7 @@ def _safe_truncate_html(raw_text: str, max_escaped_len: int) -> str:
 
     target_len = max_escaped_len - ellipsis_len
 
-    # Binary search na liczbie znakow surowego tekstu
+    # Binary search on the number of raw text characters
     low = 0
     high = len(raw_text)
     best_len = 0
@@ -2223,15 +2223,15 @@ def _format_meta_line_telegram(shared: dict) -> str:
 
 
 def _minimal_group_header_telegram(shared: dict) -> str:
-    """Najkrotszy mozliwy naglowek (tytul '…', bez opisu) - do sprawdzenia,
-    czy pojedyncza oferta w ogole zmiesci sie w wiadomosci."""
+    """Shortest possible header (title '…', no description) - used to check
+    whether a single offer fits in a message at all."""
     meta_line = _format_meta_line_telegram(shared)
     return f"<b>…</b>\n{meta_line}"
 
 
 def _format_group_header_telegram(shared: dict, max_len: int = None) -> str:
-    """Naglowek grupy dla Telegrama. Przy max_len skraca najpierw opis, a
-    tytul dopiero w ostatecznosci - zawsze przed escapowaniem HTML."""
+    """Group header for Telegram. With max_len it shortens the description
+    first and the title only as a last resort - always before HTML escaping."""
     raw_title = str(shared.get("title") or "")
     raw_desc = str(shared.get("description") or "")
     meta_line = _format_meta_line_telegram(shared)
@@ -2247,7 +2247,7 @@ def _format_group_header_telegram(shared: dict, max_len: int = None) -> str:
     if max_len is None or len(full_header) <= max_len:
         return full_header
 
-    # Za dlugi: skracamy opis, zachowujac pelny tytul.
+    # Too long: shorten the description, keeping the full title.
     prefix = f"<b>{safe_title}</b>"
     if raw_desc:
         overhead = len(prefix) + len(" — \n") + len(meta_line)
@@ -2259,7 +2259,7 @@ def _format_group_header_telegram(shared: dict, max_len: int = None) -> str:
                 if len(candidate) <= max_len:
                     return candidate
 
-    # Opis sie nie miesci: bez opisu, z (ewentualnie skroconym) tytulem.
+    # Description does not fit: drop it, keep the (possibly shortened) title.
     overhead = len("<b></b>\n") + len(meta_line)
     avail_title = max_len - overhead
     if avail_title >= 1:
@@ -2273,7 +2273,7 @@ def _format_group_header_telegram(shared: dict, max_len: int = None) -> str:
 
 
 def _format_offer_item_telegram(item: dict) -> str:
-    """Formatuje jeden egzemplarz oferty (numer + link) dla Telegrama."""
+    """Formats a single offer item (number + link) for Telegram."""
     offer_number = item.get("offer_number")
     offer_number_txt = escape_html(str(offer_number)) if offer_number else "brak"
     if item.get("reservation_link"):
@@ -2283,14 +2283,14 @@ def _format_offer_item_telegram(item: dict) -> str:
         return f"• oferta {offer_number_txt} — link niedostępny"
 
 
-# Limit Telegram API to 4096 znakow; uzywamy bezpiecznego marginesu.
+# The Telegram API limit is 4096 characters; we use a safety margin.
 TELEGRAM_MESSAGE_CHAR_LIMIT = 4096
 TELEGRAM_SAFE_LIMIT = 4000
 
 
 def telegram_preview_image_url(shared: dict) -> "str | None":
-    """Zdjecie produktu (hero_image) do podgladu linku albo None - wtedy
-    Telegram pokazuje podglad pierwszego linku z tresci."""
+    """Product image (hero_image) for the link preview, or None - then
+    Telegram shows a preview of the first link in the text."""
     url = shared.get("hero_image")
     if isinstance(url, str) and url.startswith("https://"):
         return url
@@ -2298,28 +2298,29 @@ def telegram_preview_image_url(shared: dict) -> "str | None":
 
 
 def split_telegram_messages(groups: list) -> list:
-    """Same teksty wiadomosci z split_telegram_messages_with_previews()."""
+    """Only the message texts from split_telegram_messages_with_previews()."""
     return [text for text, _ in split_telegram_messages_with_previews(groups)]
 
 
 def split_telegram_messages_with_previews(groups: list) -> list:
-    """Dzieli grupy ofert na gotowe wiadomosci HTML Telegrama i zwraca liste
-    (tekst, adres zdjecia pierwszej grupy w wiadomosci albo None). Gwarancje:
-    - zadna wiadomosc nie przekracza TELEGRAM_SAFE_LIMIT;
-    - kazda oferta (numer + pelny link) jest w dokladnie jednej wiadomosci,
-      podzial nigdy nie tnie tagu, encji ani wiersza oferty;
-    - pelny tytul ma priorytet: za duza grupa jest dzielona na kilka
-      wiadomosci z powtorzonym naglowkiem "(cd.)"; najpierw skracany jest
-      opis, tytul tylko w ostatecznosci, zawsze przed escapowaniem HTML;
-    - wiersz oferty, ktory nie zmiesci sie nawet z minimalnym naglowkiem,
-      powoduje ValueError, zanim cokolwiek zostanie wyslane."""
+    """Splits offer groups into ready Telegram HTML messages and returns a list
+    of (text, image URL of the first group in the message or None). Guarantees:
+    - no message exceeds TELEGRAM_SAFE_LIMIT;
+    - every offer (number + full link) is in exactly one message, and the
+      split never cuts a tag, an entity or an offer line;
+    - the full title has priority: a group that is too large is split into
+      several messages with a repeated "(cd.)" header; the description is
+      shortened first, the title only as a last resort, always before HTML
+      escaping;
+    - an offer line that does not fit even with the minimal header raises
+      ValueError before anything is sent."""
     if not groups:
         return []
 
     banner = "<b>IKEA Okazje - nowa oferta</b>"
     separator = "\n\n"
 
-    # Walidacja wstepna: kazda oferta musi sie zmiescic z minimalnym naglowkiem.
+    # Pre-validation: every offer must fit together with the minimal header.
     for group in groups:
         shared = group["shared"]
         min_hdr = _minimal_group_header_telegram(shared)
@@ -2332,15 +2333,15 @@ def split_telegram_messages_with_previews(groups: list) -> list:
             if len(item_line) + min_overhead > TELEGRAM_SAFE_LIMIT:
                 offer_num = item.get("offer_number") or item.get("offer_uuid") or "brak"
                 raise ValueError(
-                    f"Wiersz oferty {offer_num} jest zbyt dlugi ({len(item_line)} zn.), "
-                    f"aby zmiescic sie w limicie wiadomosci Telegrama ({TELEGRAM_SAFE_LIMIT} zn.) "
-                    f"nawet z minimalnym naglowkiem."
+                    f"Offer line {offer_num} is too long ({len(item_line)} chars) "
+                    f"to fit in the Telegram message limit ({TELEGRAM_SAFE_LIMIT} chars) "
+                    f"even with the minimal header."
                 )
 
     messages = []
     current_parts = [banner]
     current_len = len(banner)
-    # Podglad wiadomosci = zdjecie pierwszej grupy w tej wiadomosci.
+    # Message preview = image of the first group in this message.
     current_preview = None
 
     for group in groups:
@@ -2359,7 +2360,7 @@ def split_telegram_messages_with_previews(groups: list) -> list:
         full_hdr = _format_group_header_telegram(shared)
         full_hdr_len = len(full_hdr)
 
-        # Proba 1: cala grupa z pelnym naglowkiem doklejona do biezacej wiadomosci.
+        # Attempt 1: whole group with full header appended to the current message.
         avail_space_in_current = TELEGRAM_SAFE_LIMIT - current_len - len(separator)
         if items_overhead + full_hdr_len <= avail_space_in_current:
             if len(items) == 1:
@@ -2374,13 +2375,13 @@ def split_telegram_messages_with_previews(groups: list) -> list:
                 current_len += len(separator) + len(full_group_block)
                 continue
 
-        # Proba 2: nie miesci sie - zamykamy biezaca wiadomosc (jesli niepusta).
+        # Attempt 2: it does not fit - close the current message (if non-empty).
         if len(current_parts) > 1:
             messages.append(("\n\n".join(current_parts), current_preview))
             current_parts = [banner]
             current_len = len(banner)
 
-        # Proba 3: cala grupa z pelnym naglowkiem w nowej wiadomosci.
+        # Attempt 3: whole group with full header in a new message.
         avail_space_fresh = TELEGRAM_SAFE_LIMIT - len(banner) - len(separator)
         if items_overhead + full_hdr_len <= avail_space_fresh:
             if len(items) == 1:
@@ -2394,7 +2395,7 @@ def split_telegram_messages_with_previews(groups: list) -> list:
                 current_len = len(banner) + len(separator) + len(full_group_block)
                 continue
 
-        # Proba 4: grupa za duza na jedna wiadomosc - dzielimy jej oferty.
+        # Attempt 4: group too large for one message - split its offers.
         if len(current_parts) > 1:
             messages.append(("\n\n".join(current_parts), current_preview))
             current_parts = [banner]
@@ -2440,29 +2441,29 @@ def split_telegram_messages_with_previews(groups: list) -> list:
     if len(current_parts) > 1:
         messages.append(("\n\n".join(current_parts), current_preview))
 
-    # Niezmiennik dlugosci - ostatnia linia obrony przed wyslaniem.
+    # Length invariant - last line of defence before sending.
     for idx, (msg, _) in enumerate(messages, 1):
         if len(msg) > TELEGRAM_SAFE_LIMIT:
             raise ValueError(
-                f"Wiadomosc {idx}/{len(messages)} przekracza bezpieczny limit "
-                f"{TELEGRAM_SAFE_LIMIT} znakow (faktyczna dlugosc: {len(msg)})."
+                f"Message {idx}/{len(messages)} exceeds the safe limit of "
+                f"{TELEGRAM_SAFE_LIMIT} characters (actual length: {len(msg)})."
             )
 
     return messages
 
 
-# HTTP 429 z Bot API: jedno ponowienie po retry_after (brak -> 5 s). Gdy
-# retry_after przekracza 60 s - blad bez ponowienia, zeby nie wstrzymywac
-# cyklu (oferty pojda w nastepnym).
+# HTTP 429 from the Bot API: one retry after retry_after (missing -> 5 s). When
+# retry_after exceeds 60 s - error without retry, so the cycle is not held
+# up (the offers will go out in the next one).
 TELEGRAM_RATE_LIMIT_DEFAULT_WAIT_SECONDS = 5
 TELEGRAM_RATE_LIMIT_MAX_WAIT_SECONDS = 60
-# Przerwa miedzy wiadomosciami jednej serii (Telegram limituje ok. 1
-# wiadomosc/s na czat).
+# Pause between messages of one series (Telegram limits to about 1
+# message/s per chat).
 TELEGRAM_SERIES_DELAY_SECONDS = 1.0
 
 
 class TelegramApiError(RuntimeError):
-    """Blad Bot API. Tresc nigdy nie zawiera URL ani tokenu bota."""
+    """Bot API error. The message never contains the URL or the bot token."""
 
     def __init__(self, message: str, status_code: "int | None" = None,
                  retry_after: "float | None" = None):
@@ -2472,8 +2473,8 @@ class TelegramApiError(RuntimeError):
 
 
 def _hide_telegram_token(text) -> str:
-    """Maskuje token bota, gdyby wrocil w tresci bledu - takze w postaci
-    repr() (np. http.client.InvalidURL pokazuje URL przez repr)."""
+    """Masks the bot token in case it comes back in an error message - also in
+    repr() form (e.g. http.client.InvalidURL shows the URL via repr)."""
     text = str(text)
     if TELEGRAM_BOT_TOKEN:
         for form in (TELEGRAM_BOT_TOKEN, repr(TELEGRAM_BOT_TOKEN)[1:-1]):
@@ -2482,8 +2483,8 @@ def _hide_telegram_token(text) -> str:
 
 
 def _telegram_error_details(body: bytes) -> tuple:
-    """(description, retry_after) z JSON bledu Bot API; brakujace albo
-    niepoprawne pola -> None."""
+    """(description, retry_after) from a Bot API error JSON; missing or
+    invalid fields -> None."""
     try:
         data = json.loads(body.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
@@ -2508,9 +2509,10 @@ def _telegram_error_details(body: bytes) -> tuple:
 
 
 def telegram_api_call(method: str, payload: dict, timeout: float):
-    """POST JSON do metody Bot API, zwraca pole 'result'. Bledy jako
-    TelegramApiError z kodem HTTP i opisem od Telegrama. URL zawiera token,
-    wiec str() i .url wyjatkow urllib nie trafiaja do komunikatu."""
+    """POSTs JSON to a Bot API method, returns the 'result' field. Errors come
+    as TelegramApiError with the HTTP code and Telegram's description. The URL
+    contains the token, so str() and .url of urllib exceptions never reach
+    the message."""
     url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/{method}"
     req = urllib.request.Request(
         url,
@@ -2527,7 +2529,7 @@ def telegram_api_call(method: str, payload: dict, timeout: float):
         except Exception:
             error_body = b""
         description, retry_after = _telegram_error_details(error_body)
-        message = f"Telegram API ({method}) zwrocilo HTTP {exc.code}"
+        message = f"Telegram API ({method}) returned HTTP {exc.code}"
         if description:
             message += f": {_hide_telegram_token(description)}"
         raise TelegramApiError(message, exc.code, retry_after) from None
@@ -2535,12 +2537,12 @@ def telegram_api_call(method: str, payload: dict, timeout: float):
         reason = exc.reason if isinstance(exc, urllib.error.URLError) else exc
         reason_text = str(reason) or type(reason).__name__
         raise TelegramApiError(
-            f"Blad polaczenia z Telegram API ({method}): {_hide_telegram_token(reason_text)}"
+            f"Telegram API ({method}) connection error: {_hide_telegram_token(reason_text)}"
         ) from None
     except Exception as exc:
-        # Np. http.client.InvalidURL - jego tresc zawiera sciezke URL z tokenem.
+        # E.g. http.client.InvalidURL - its message contains the URL path with the token.
         raise TelegramApiError(
-            f"Blad wywolania Telegram API ({method}): "
+            f"Telegram API ({method}) call error: "
             f"{_hide_telegram_token(exception_text(exc))}"
         ) from None
 
@@ -2548,29 +2550,29 @@ def telegram_api_call(method: str, payload: dict, timeout: float):
         data = json.loads(body.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
         raise TelegramApiError(
-            f"Telegram API ({method}) zwrocilo odpowiedz, ktora nie jest JSON."
+            f"Telegram API ({method}) returned a response that is not JSON."
         ) from None
     if not isinstance(data, dict) or data.get("ok") is not True:
         description = data.get("description") if isinstance(data, dict) else None
         raise TelegramApiError(
-            f"Telegram API ({method}) zwrocilo blad: "
-            f"{_hide_telegram_token(description or 'brak opisu')}"
+            f"Telegram API ({method}) returned an error: "
+            f"{_hide_telegram_token(description or 'no description')}"
         )
     return data.get("result")
 
 
 def telegram_send_message(text: str, chat_id=None, preview_url=None, disable_preview=False) -> None:
-    """Wysyla wiadomosc HTML. preview_url - obraz w podgladzie linku (bez
-    niego Telegram bierze pierwszy link z tresci), disable_preview - bez
-    podgladu. Po HTTP 429 czeka retry_after i ponawia raz; retry_after
-    ponad TELEGRAM_RATE_LIMIT_MAX_WAIT_SECONDS albo SIGTERM w trakcie
-    czekania - blad bez ponowienia."""
+    """Sends an HTML message. preview_url - image in the link preview (without
+    it Telegram takes the first link in the text), disable_preview - no
+    preview. After HTTP 429 it waits retry_after and retries once; retry_after
+    above TELEGRAM_RATE_LIMIT_MAX_WAIT_SECONDS or SIGTERM during the wait -
+    error without retry."""
     payload = {
         "chat_id": chat_id or TELEGRAM_CHAT_ID,
         "text": text,
         "parse_mode": "HTML",
     }
-    # link_preview_options (Bot API 7.0) zastepuje disable_web_page_preview.
+    # link_preview_options (Bot API 7.0) replaces disable_web_page_preview.
     if disable_preview:
         payload["link_preview_options"] = {"is_disabled": True}
     elif preview_url:
@@ -2585,26 +2587,26 @@ def telegram_send_message(text: str, chat_id=None, preview_url=None, disable_pre
 
     retry_after = rate_limit_error.retry_after
     if retry_after is not None and retry_after > TELEGRAM_RATE_LIMIT_MAX_WAIT_SECONDS:
-        # Ponowienie przed uplywem retry_after i tak by sie nie udalo.
+        # A retry before retry_after elapses would fail anyway.
         raise TelegramApiError(
-            f"{rate_limit_error} (Telegram kazal czekac {retry_after:.0f}s - dluzej niz "
-            f"{TELEGRAM_RATE_LIMIT_MAX_WAIT_SECONDS}s, bez ponowienia)",
+            f"{rate_limit_error} (Telegram asked to wait {retry_after:.0f}s - longer than "
+            f"{TELEGRAM_RATE_LIMIT_MAX_WAIT_SECONDS}s, no retry)",
             429,
             retry_after,
         )
     delay = retry_after or TELEGRAM_RATE_LIMIT_DEFAULT_WAIT_SECONDS
-    log(f"Telegram: limit wysylania (HTTP 429) - ponawiam za {delay:.0f}s.", to_stderr=True)
+    log(f"Telegram: send rate limit (HTTP 429) - retrying in {delay:.0f}s.", to_stderr=True)
     if SHUTDOWN_EVENT.wait(delay):
         raise TelegramApiError(
-            f"{rate_limit_error} (zamykanie procesu - bez ponowienia)", 429
+            f"{rate_limit_error} (process shutting down - no retry)", 429
         )
     telegram_api_call("sendMessage", payload, REQUEST_TIMEOUT)
 
 
 def send_telegram(new_offers) -> None:
-    """Wysyla oferty Telegramem. Cala seria jest budowana i walidowana
-    (split_telegram_messages_with_previews()) przed wyslaniem pierwszej
-    wiadomosci; kazda dostaje w podgladzie zdjecie swojej pierwszej grupy."""
+    """Sends offers via Telegram. The whole series is built and validated
+    (split_telegram_messages_with_previews()) before the first message is
+    sent; each message gets the image of its first group as the preview."""
     groups = group_offers_for_notification(new_offers)
     messages = split_telegram_messages_with_previews(groups)
     if not messages:
@@ -2613,22 +2615,22 @@ def send_telegram(new_offers) -> None:
     sent_count = 0
     for index, (msg, preview_url) in enumerate(messages):
         if index > 0:
-            # Zwykly sleep, nie SHUTDOWN_EVENT.wait(): po SIGTERM seria bez
-            # przerw dostalaby 429 i poszla po restarcie jeszcze raz w calosci.
+            # Plain sleep, not SHUTDOWN_EVENT.wait(): after SIGTERM a series without
+            # pauses would get 429 and be sent again in full after the restart.
             time.sleep(TELEGRAM_SERIES_DELAY_SECONDS)
         try:
             telegram_send_message(msg, preview_url=preview_url)
             sent_count += 1
         except Exception as exc:
             raise RuntimeError(
-                f"Telegram: wyslano {sent_count}/{len(messages)} wiadomosci, "
-                f"blad przy wiadomosci #{sent_count + 1}: {exc}"
+                f"Telegram: sent {sent_count}/{len(messages)} messages, "
+                f"error on message #{sent_count + 1}: {exc}"
             )
 
 
-# ---------------- POWIADOMIENIA O UTRACIE/ODZYSKANIU DOSTEPU (403/429) ----------------
-# Alert o dostepie do API jako calosci (nie o ofertach). Stan w bloku
-# 'ikea_access_notification', kanaly te same co dla ofert.
+# ---------------- ACCESS LOST/RESTORED NOTIFICATIONS (403/429) ----------------
+# Alert about access to the API as a whole (not about offers). State in the
+# 'ikea_access_notification' block, same channels as for offers.
 
 ACCESS_OUTAGE_EMAIL_SUBJECT = "IKEA Okazje: brak dostepu (HTTP 403/429)"
 ACCESS_OUTAGE_MESSAGE = (
@@ -2647,10 +2649,10 @@ ACCESS_RECOVERY_TELEGRAM_MESSAGE = "✅ " + ACCESS_RECOVERY_MESSAGE
 
 
 def notify_status_message(email_subject: str, email_body: str, telegram_text: str) -> list:
-    """Wysyla komunikat o stanie monitora (dostep do API, awaria) wszystkimi
-    wlaczonymi kanalami. telegram_text idzie z parse_mode=HTML. Zwraca
-    liste bledow (po jednym na kanal), zeby wolajacy rozpoznal calkowita
-    porazke dostawy."""
+    """Sends a monitor status message (API access, failure) over all
+    enabled channels. telegram_text is sent with parse_mode=HTML. Returns
+    a list of errors (one per channel), so the caller can detect a total
+    delivery failure."""
     errors = []
 
     if EMAIL_ENABLED:
@@ -2669,85 +2671,85 @@ def notify_status_message(email_subject: str, email_body: str, telegram_text: st
 
 
 def handle_access_notification_state(all_stores_blocked: bool, blocked_status_code) -> None:
-    """Aktualizuje stan alertu o dostepie po cyklu kwalifikujacym sie: pelna
-    blokada 403/429 wszystkich sklepow albo pelny sukces. Cykle czesciowe
-    obsluguje reset_pending_outage_after_partial_cycle().
+    """Updates the access alert state after a qualifying cycle: a full
+    403/429 block of all stores or a full success. Partial cycles are
+    handled by reset_pending_outage_after_partial_cycle().
 
-    Alert o utracie wymaga DWOCH kolejnych w pelni zablokowanych cykli
-    (pierwszy tylko ustawia pending_outage), zeby pojedyncza przejsciowa
-    blokada nie dawala pary alertow. Odstep miedzy cyklami wynika z
-    istniejacego harmonogramu (backoff/Retry-After) - ta funkcja niczego
-    nie planuje. Pelny sukces: przy pending_outage czysci stan po cichu,
-    przy outage_active wysyla jeden alert o odzyskaniu. Gdy dostawa alertu
-    zawiedzie na wszystkich kanalach, stan sie nie zmienia i nastepny
-    kwalifikujacy cykl sprobuje ponownie."""
+    An access lost alert requires TWO consecutive fully blocked cycles
+    (the first only sets pending_outage), so that a single transient
+    block does not produce a pair of alerts. The gap between cycles comes
+    from the existing schedule (backoff/Retry-After) - this function does
+    not schedule anything. Full success: with pending_outage it clears the
+    state silently, with outage_active it sends one access restored alert.
+    When alert delivery fails on all channels, the state does not change
+    and the next qualifying cycle tries again."""
     state = get_access_notification_state()
     active_channels = (1 if EMAIL_ENABLED else 0) + (1 if TELEGRAM_ENABLED else 0)
 
     if all_stores_blocked:
         if state.get("outage_active"):
-            return  # alert juz wyslany
+            return  # alert already sent
 
         if not state.get("pending_outage"):
-            # Pierwszy taki cykl: tylko trwale oznaczamy, bez alertu.
+            # First such cycle: only mark it persistently, no alert.
             set_access_notification_state(False, blocked_status_code, pending_outage=True)
             log(
-                "Pierwszy w pelni zablokowany cykl (HTTP 403/429 na wszystkich "
-                "skonfigurowanych sklepach) - oznaczam jako oczekujaca utrata "
-                "dostepu, bez wysylania alertu. Alert pojdzie tylko, jesli "
-                "NASTEPNY kwalifikujacy cykl (wg istniejacego harmonogramu/"
-                "backoffu) rowniez bedzie w pelni zablokowany."
+                "First fully blocked cycle (HTTP 403/429 on all configured "
+                "stores) - marking as pending access loss, without sending "
+                "an alert. The alert will be sent only if the NEXT "
+                "qualifying cycle (per the existing schedule/backoff) is "
+                "also fully blocked."
             )
             return
 
-        # Drugi kolejny taki cykl - potwierdzenie, wysylamy alert.
+        # Second consecutive such cycle - confirmed, send the alert.
         errors = notify_status_message(
             ACCESS_OUTAGE_EMAIL_SUBJECT, ACCESS_OUTAGE_MESSAGE, ACCESS_OUTAGE_TELEGRAM_MESSAGE
         )
         for err in errors:
-            log(f"Blad wysylki alertu o utracie dostepu ({err})", to_stderr=True)
+            log(f"ERROR sending access lost alert ({err})", to_stderr=True)
         if errors and len(errors) == active_channels:
-            # pending_outage zostaje - nastepny cykl ponowi wysylke.
+            # pending_outage stays - the next cycle retries sending.
             return
 
         set_access_notification_state(True, blocked_status_code, pending_outage=False)
         log(
-            "Wyslano alert o utracie dostepu do IKEA (HTTP 403/429) - "
-            "potwierdzone dwoma kolejnymi w pelni zablokowanymi cyklami."
+            "Sent IKEA access lost alert (HTTP 403/429) - "
+            "confirmed by two consecutive fully blocked cycles."
         )
     else:
         if state.get("pending_outage"):
-            # Sukces przed potwierdzeniem - alertu nie bylo, czyscimy po cichu.
+            # Success before confirmation - no alert was sent, clear silently.
             set_access_notification_state(False, None, pending_outage=False)
             log(
-                "Pelny sukces po oczekujacej (niepotwierdzonej) utracie "
-                "dostepu - czyszcze stan bez wysylania jakiegokolwiek "
-                "powiadomienia."
+                "Full success after a pending (unconfirmed) access "
+                "loss - clearing the state without sending any "
+                "notification."
             )
             return
 
         if not state.get("outage_active"):
-            return  # nie bylo utraty dostepu
+            return  # there was no access loss
 
         errors = notify_status_message(
             ACCESS_RECOVERY_EMAIL_SUBJECT, ACCESS_RECOVERY_MESSAGE, ACCESS_RECOVERY_TELEGRAM_MESSAGE
         )
         for err in errors:
-            log(f"Blad wysylki alertu o odzyskaniu dostepu ({err})", to_stderr=True)
+            log(f"ERROR sending access restored alert ({err})", to_stderr=True)
         if errors and len(errors) == active_channels:
             return
 
         set_access_notification_state(False, None, pending_outage=False)
-        log("Wyslano alert o odzyskaniu dostepu do IKEA.")
+        log("Sent IKEA access restored alert.")
 
 
 def reset_pending_outage_after_partial_cycle() -> None:
-    """Cykl czesciowy/mieszany (np. jeden sklep OK, drugi 403; albo 403 i
-    5xx) nie jest ani kwalifikujaca sie porazka, ani pelnym sukcesem.
-    Zeruje tylko niepotwierdzona sekwencje (pending_outage i jej
-    last_status_code) - kolejna pelna blokada zaczyna potwierdzanie od
-    nowa. Wyslany alert (outage_active) zostaje do pelnego sukcesu; blok
-    'blocking_backoff' nie jest tu ruszany."""
+    """A partial/mixed cycle (e.g. one store OK, another 403; or 403 and
+    5xx) is neither a qualifying failure nor a full success.
+    It only resets the unconfirmed sequence (pending_outage and its
+    last_status_code) - the next full block starts confirmation from
+    scratch. A sent alert (outage_active) stays until a full success; the
+    'blocking_backoff' block is not touched here."""
     state = get_access_notification_state()
     if not state.get("pending_outage"):
         return
@@ -2757,19 +2759,19 @@ def reset_pending_outage_after_partial_cycle() -> None:
         pending_outage=False,
     )
     log(
-        "Czesciowy/mieszany cykl (nie pelna blokada 403/429, nie pelny "
-        "sukces) - zeruje oczekujaca, niepotwierdzona sekwencje utraty "
-        "dostepu. Kolejna pelna blokada 403/429 zacznie nowe, dwucyklowe "
-        "potwierdzanie od nowa."
+        "Partial/mixed cycle (not a full 403/429 block, not a full "
+        "success) - resetting the pending, unconfirmed access loss "
+        "sequence. The next full 403/429 block will start a new, two-cycle "
+        "confirmation from scratch."
     )
 
 
-# ---------------- POWIADOMIENIA O DLUZSZEJ AWARII MONITORA ----------------
-# Alert, gdy kolejne cykle koncza sie bledem innym niz pelna blokada 403/429
-# (ta ma wlasny alert powyzej). Stan w bloku 'health', kanaly te same co
-# dla ofert.
+# ---------------- PROLONGED MONITOR FAILURE NOTIFICATIONS ----------------
+# Alert when consecutive cycles end with an error other than a full 403/429
+# block (that one has its own alert above). State in the 'health' block,
+# same channels as for offers.
 
-# Wynik cyklu dla bloku 'health' (patrz run_ikea_check_cycle()).
+# Cycle outcome for the 'health' block (see run_ikea_check_cycle()).
 CYCLE_SKIPPED = "skipped"
 CYCLE_HEALTHY = "healthy"
 CYCLE_UNHEALTHY = "unhealthy"
@@ -2783,9 +2785,9 @@ HEALTH_RECOVERY_MESSAGE = (
 
 
 def format_local_timestamp(epoch) -> str:
-    """Czas lokalny 'RRRR-MM-DD GG:MM:SS', 'nigdy' dla None albo 'nieznany
-    czas' dla nie-liczby i wartosci spoza zakresu - dostaje tez wartosci z
-    plikow stanu, ktore moga byc uszkodzone."""
+    """Local time 'YYYY-MM-DD HH:MM:SS', 'nigdy' for None or 'nieznany
+    czas' for non-numbers and out-of-range values - it also receives values
+    from state files, which may be corrupted."""
     if epoch is None:
         return "nigdy"
     if isinstance(epoch, bool) or not isinstance(epoch, (int, float)):
@@ -2797,7 +2799,7 @@ def format_local_timestamp(epoch) -> str:
 
 
 def build_health_alert_message(state: dict) -> str:
-    """Tresc alertu o awarii (tekst; dla Telegrama escapowany przez wolajacego)."""
+    """Monitor failure alert text (plain; escaped by the caller for Telegram)."""
     return (
         "Monitor IKEA nie moze poprawnie sprawdzic ofert.\n"
         f"Kolejne nieudane cykle: {state['consecutive_failed_cycles']}\n"
@@ -2811,20 +2813,20 @@ def build_health_alert_message(state: dict) -> str:
 
 
 def exception_text(exc: BaseException) -> str:
-    """Tresc wyjatku albo nazwa typu, gdy tresc jest pusta (np. TimeoutError())."""
+    """Exception message, or the type name when the message is empty (e.g. TimeoutError())."""
     return str(exc) or type(exc).__name__
 
 
 def describe_store_errors(store_errors: dict) -> str:
-    """Krotki opis bledow sklepow dla bloku 'health'."""
+    """Short description of store errors for the 'health' block."""
     return "; ".join(
         f"sklep {store_id}: {exception_text(exc)}" for store_id, exc in store_errors.items()
     )
 
 
 def sanitize_error_description(text: str) -> str:
-    """Opis bledu trafia do pliku stanu i do alertu: bez sekretow i adresow
-    URL, w jednej linii, max HEALTH_LAST_ERROR_MAX_CHARS znakow."""
+    """The error description goes to the state file and the alert: no secrets
+    or URLs, a single line, at most HEALTH_LAST_ERROR_MAX_CHARS characters."""
     text = str(text)
     for secret in (TELEGRAM_BOT_TOKEN, SMTP_PASS):
         if secret:
@@ -2837,19 +2839,19 @@ def sanitize_error_description(text: str) -> str:
 
 
 def _all_channels_failed(errors: list) -> bool:
-    """Dostawa komunikatu zawiodla na wszystkich wlaczonych kanalach."""
+    """Message delivery failed on all enabled channels."""
     return bool(errors) and len(errors) == len(_enabled_channels())
 
 
 def update_health_state(outcome: str, error_description=None) -> None:
-    """Aktualizuje blok 'health' po cyklu jednym zapisem na dysk i wysyla co
-    najwyzej jeden komunikat: alert po HEALTH_ALERT_AFTER_CYCLES kolejnych
-    nieudanych cyklach (0 - bez alertu) albo informacje o powrocie do
-    dzialania po wyslanym alercie. Gdy dostawa zawiedzie na wszystkich
-    kanalach, alert_active sie nie zmienia i nastepny taki cykl ponawia.
-    Alert nie idzie, gdy alert o dostepie 403/429 czeka na potwierdzenie
-    albo jest aktywny (licznik i last_error rosna dalej). Cykl pominiety
-    (CYCLE_SKIPPED) niczego nie zmienia."""
+    """Updates the 'health' block after a cycle with a single disk write and
+    sends at most one message: an alert after HEALTH_ALERT_AFTER_CYCLES
+    consecutive failed cycles (0 - no alert) or a notice that the monitor
+    works again after an alert was sent. When delivery fails on all
+    channels, alert_active does not change and the next such cycle retries.
+    The alert is not sent while a 403/429 access alert is pending
+    confirmation or active (the counter and last_error keep growing). A
+    skipped cycle (CYCLE_SKIPPED) changes nothing."""
     if outcome == CYCLE_SKIPPED:
         return
     state = get_health_state()
@@ -2865,10 +2867,10 @@ def update_health_state(outcome: str, error_description=None) -> None:
                 "✅ " + escape_html(HEALTH_RECOVERY_MESSAGE),
             )
             for err in errors:
-                log(f"Blad wysylki powiadomienia o powrocie monitora ({err})", to_stderr=True)
+                log(f"ERROR sending monitor recovery notification ({err})", to_stderr=True)
             if not _all_channels_failed(errors):
                 state["alert_active"] = False
-                log("Wyslano powiadomienie o powrocie monitora do poprawnego dzialania.")
+                log("Sent notification that the monitor is working correctly again.")
         set_health_state(state)
         return
 
@@ -2876,18 +2878,18 @@ def update_health_state(outcome: str, error_description=None) -> None:
     state["last_error"] = sanitize_error_description(error_description or "nieznany blad")
     failed_cycles = state["consecutive_failed_cycles"]
     log(
-        f"Nieudany cykl monitora ({failed_cycles} z rzedu): {state['last_error']}",
+        f"Failed monitor cycle ({failed_cycles} in a row): {state['last_error']}",
         to_stderr=True,
     )
     threshold = HEALTH_ALERT_AFTER_CYCLES
     alert_due = threshold > 0 and failed_cycles >= threshold and not state["alert_active"]
     access = get_access_notification_state()
     if alert_due and (access.get("pending_outage") or access.get("outage_active")):
-        # Trwa utrata dostepu 403/429 z wlasnym alertem - jeden incydent to
-        # jeden alert i jedno odzyskanie, a nie dwa.
+        # A 403/429 access loss with its own alert is ongoing - one incident
+        # means one alert and one recovery, not two.
         log(
-            "Alert o awarii monitora wstrzymany - trwa (albo czeka na "
-            "potwierdzenie) utrata dostepu do IKEA (HTTP 403/429)."
+            "Monitor failure alert suppressed - an IKEA access loss "
+            "(HTTP 403/429) is ongoing (or pending confirmation)."
         )
     elif alert_due:
         message = build_health_alert_message(state)
@@ -2895,14 +2897,14 @@ def update_health_state(outcome: str, error_description=None) -> None:
             HEALTH_ALERT_EMAIL_SUBJECT, message, "⚠️ " + escape_html(message)
         )
         for err in errors:
-            log(f"Blad wysylki alertu o awarii monitora ({err})", to_stderr=True)
+            log(f"ERROR sending monitor failure alert ({err})", to_stderr=True)
         if not _all_channels_failed(errors):
             state["alert_active"] = True
-            log(f"Wyslano alert o awarii monitora ({failed_cycles} nieudanych cykli z rzedu).")
+            log(f"Sent monitor failure alert ({failed_cycles} failed cycles in a row).")
     set_health_state(state)
 
 
-# ---------------- KOMENDY TELEGRAMA ----------------
+# ---------------- TELEGRAM COMMANDS ----------------
 
 def load_telegram_offset() -> int:
     if not os.path.exists(TELEGRAM_OFFSET_FILE):
@@ -2919,19 +2921,19 @@ def save_telegram_offset(offset: int) -> None:
 
 
 def telegram_get_updates(offset: int, timeout: int = 0) -> list:
-    """getUpdates; timeout > 0 to long polling - Telegram trzyma zapytanie
-    do timeout sekund, wiec limit HTTP jest o REQUEST_TIMEOUT dluzszy."""
+    """getUpdates; timeout > 0 means long polling - Telegram holds the request
+    for up to timeout seconds, so the HTTP limit is REQUEST_TIMEOUT longer."""
     try:
         result = telegram_api_call(
             "getUpdates", {"offset": offset, "timeout": timeout}, timeout + REQUEST_TIMEOUT
         )
     except TelegramApiError as exc:
         if exc.status_code == 409:
-            # Telegram oddaje aktualizacje tylko jednemu odbiorcy.
+            # Telegram delivers updates to only one consumer.
             raise TelegramApiError(
-                f"{exc}. Prawdopodobnie dziala druga instancja skryptu z tym "
-                "samym botem (cron, systemd albo reczne uruchomienie) albo bot "
-                "ma ustawiony webhook - patrz README.",
+                f"{exc}. Probably a second instance of the script is running with "
+                "the same bot (cron, systemd or a manual run) or the bot has a "
+                "webhook set - see README.",
                 409,
             ) from None
         raise
@@ -2939,49 +2941,49 @@ def telegram_get_updates(offset: int, timeout: int = 0) -> list:
 
 
 def get_telegram_bot_username() -> str:
-    """Nazwa tego bota z getMe, zapamietana na czas procesu. Blad
-    zapytania albo brak nazwy -> TelegramApiError (bez zapamietania)."""
+    """This bot's username from getMe, cached for the process lifetime. A failed
+    request or a missing username -> TelegramApiError (nothing is cached)."""
     global TELEGRAM_BOT_USERNAME
     if TELEGRAM_BOT_USERNAME is None:
         result = telegram_api_call("getMe", {}, REQUEST_TIMEOUT)
         username = result.get("username") if isinstance(result, dict) else None
         if not isinstance(username, str) or not username:
-            raise TelegramApiError("Telegram API (getMe) nie zwrocilo nazwy bota.")
+            raise TelegramApiError("Telegram API (getMe) did not return the bot username.")
         TELEGRAM_BOT_USERNAME = username
     return TELEGRAM_BOT_USERNAME
 
 
 def command_addressed_to_this_bot(suffix: str) -> bool:
-    """Komenda /cmd@nazwa jest dla nas tylko, gdy nazwa to ten bot (bez
-    wielkosci liter). Gdy getMe zawiedzie, komenda jest pomijana - lepiej
-    pominac wlasna komende niz wykonac komende innego bota w grupie."""
+    """A /cmd@name command is for us only if name is this bot (case
+    insensitive). If getMe fails, the command is skipped - better to skip
+    our own command than to run another bot's command in a group."""
     try:
         username = get_telegram_bot_username()
     except Exception as exc:
         log(
-            "Telegram: nie udalo sie ustalic nazwy bota (getMe) - pomijam komende "
-            f"z @nazwa_bota: {exception_text(exc)}",
+            "Telegram: could not determine the bot username (getMe) - skipping command "
+            f"with @bot_name: {exception_text(exc)}",
             to_stderr=True,
         )
         return False
     return suffix.lower() == username.lower()
 
 
-# /oferty: limity jednej grupy, zeby kazda zmiescila sie w wiadomosci.
+# /oferty: limits for a single group, so that each one fits in a message.
 LAST_MATCHES_MAX_LINKS_PER_GROUP = 10
 LAST_MATCHES_GROUP_HEADER_MAX_CHARS = 600
 
 
 def _store_list_text(store_ids) -> str:
-    """'Wroclaw (294), Sklep 999 (999)' - escapowane."""
+    """'Wroclaw (294), Sklep 999 (999)' - HTML-escaped."""
     return ", ".join(
         f"{escape_html(store_display_name(sid))} ({escape_html(str(sid))})" for sid in store_ids
     )
 
 
 def _format_last_match_item(item: dict) -> str:
-    """Link 'Rezerwuj' albo numer oferty, gdy linku nie ma. Tylko https -
-    plik z dopasowaniami mogl byc edytowany recznie."""
+    """'Rezerwuj' link, or the offer number if there is no link. Only https -
+    the matches file may have been edited by hand."""
     link = item.get("reservation_link")
     if isinstance(link, str) and link.startswith("https://"):
         return f'<a href="{escape_html_attr(link)}">Rezerwuj</a>'
@@ -3004,13 +3006,13 @@ def _format_last_matches_group(group: dict) -> str:
 
 
 def format_last_matches_message() -> str:
-    """Odpowiedz na /oferty: dopasowania z LAST_MATCHES_FILE, pogrupowane
-    jak w powiadomieniach, w jednej wiadomosci (nadmiar grup jest tylko
-    liczony)."""
+    """Reply to /oferty: matches from LAST_MATCHES_FILE, grouped as in
+    notifications, in a single message (groups that do not fit are only
+    counted)."""
     try:
         data = load_last_matches()
     except (OSError, ValueError) as exc:
-        log(f"Blad odczytu {LAST_MATCHES_FILE}: {exception_text(exc)}", to_stderr=True)
+        log(f"ERROR reading {LAST_MATCHES_FILE}: {exception_text(exc)}", to_stderr=True)
         return (
             "Nie udalo sie odczytac zapisanych dopasowan - plik zostanie "
             "nadpisany przy nastepnym sprawdzeniu ofert."
@@ -3038,8 +3040,8 @@ def format_last_matches_message() -> str:
     lines.append(f"Ofert: {len(offers)}, produktow: {len(groups)}.")
 
     separator = "\n\n"
-    # Miejsce na dopisek o pominietych grupach, rezerwowane przed kazda
-    # grupa poza ostatnia.
+    # Room for the note about skipped groups, reserved before every
+    # group except the last one.
     tail_reserve = len(separator) + len(f"... i jeszcze {len(groups)} produktow")
     parts = ["\n".join(lines)]
     length = len(parts[0])
@@ -3057,8 +3059,8 @@ def format_last_matches_message() -> str:
 
 
 def _format_status_check_lines() -> list:
-    """Linie /status o sprawdzaniu ofert: ostatnie udane sprawdzenie, liczba
-    dopasowan, backoff i alert o awarii."""
+    """/status lines about offer checks: last successful check, number of
+    matches, backoff and monitor failure alert."""
     health = get_health_state()
     last_ok = health["last_successful_check_at"]
     lines = [
@@ -3154,7 +3156,7 @@ def _other_countries_hint() -> str:
 
 
 def format_stores_message() -> str:
-    """/sklepy bez argumentu: aktywne sklepy i sklepy kraju COUNTRY."""
+    """/sklepy without an argument: active stores and stores of country COUNTRY."""
     lines = _active_stores_lines()
     lines.append("")
     builtin = BUILTIN_STORES.get(COUNTRY)
@@ -3181,15 +3183,15 @@ def format_stores_message() -> str:
 
 
 def format_country_stores_message(country: str, phrase: str = "") -> str:
-    """/sklepy <kraj> [fraza]: sklepy kraju (wbudowane albo z ikea.com),
-    opcjonalnie tylko te, ktorych nazwa zawiera fraze."""
+    """/sklepy <country> [phrase]: stores of a country (built-in or from ikea.com),
+    optionally only those whose name contains the phrase."""
     country = country.lower()
     safe_cc = escape_html(country.upper())
     builtin = BUILTIN_STORES.get(country) or {}
     note = None
     stores, error = get_store_catalog(country)
     if builtin:
-        # Wbudowana lista zawsze dziala; z ikea.com dochodza nowe sklepy.
+        # The built-in list always works; ikea.com adds new stores.
         stores = {**{sid: info["name"] for sid, info in builtin.items()}, **(stores or {})}
     else:
         if stores is None:
@@ -3220,7 +3222,7 @@ def format_country_stores_message(country: str, phrase: str = "") -> str:
         else f"{escape_html(country)}:&lt;numer&gt;"
     )
     footer = f"Dodaj: /dodajsklep {example}"
-    # Zapas na wiersz "... i jeszcze N" i pusta linie przed stopka.
+    # Reserve for the "... i jeszcze N" line and the blank line before the footer.
     length = sum(len(line) + 1 for line in lines) + len(footer) + 100
     shown = 0
     for name, sid in entries:
@@ -3241,7 +3243,7 @@ def format_country_stores_message(country: str, phrase: str = "") -> str:
 
 
 def handle_stores_command(arg: str) -> str:
-    """/sklepy [kraj] [fraza] albo /sklepy <fraza> (sklepy kraju COUNTRY)."""
+    """/sklepy [country] [phrase] or /sklepy <phrase> (stores of country COUNTRY)."""
     if not arg:
         return format_stores_message()
     first, _, rest = arg.partition(" ")
@@ -3251,7 +3253,7 @@ def handle_stores_command(arg: str) -> str:
 
 
 def _catalog_number(stores, number: str) -> str:
-    """Numer w postaci z listy sklepow ('66' -> '066'), gdy tam jest."""
+    """The number as written in the store list ('66' -> '066'), if it is there."""
     for candidate in stores or {}:
         if same_store_number(candidate, number):
             return candidate
@@ -3259,11 +3261,12 @@ def _catalog_number(stores, number: str) -> str:
 
 
 def handle_add_store_command(arg: str) -> str:
-    """/dodajsklep <numer> albo <kraj>:<numer>. Sklep z wbudowanej listy
-    (Polska) jest sprawdzany bez zapytania do IKEA; inny - z lista z
-    ikea.com. Gdy listy nie da sie pobrac: w kraju z wbudowana lista sklep
-    jest odrzucany, w innym - dodawany z ostrzezeniem. Sklep z kraju bez
-    ofert online (circular_online_warning()) tez dostaje ostrzezenie."""
+    """/dodajsklep <number> or <country>:<number>. A store from the built-in list
+    (Poland) is validated without a request to IKEA; any other - against the
+    store list from ikea.com. If the list cannot be fetched: in a country with
+    a built-in list the store is rejected, elsewhere - added with a warning. A
+    store from a country without online offers (circular_online_warning())
+    also gets a warning."""
     safe_arg = escape_html(arg)
     ref = parse_store_ref(arg)
     if ref is None:
@@ -3279,12 +3282,12 @@ def handle_add_store_command(arg: str) -> str:
     warning = None
     builtin = BUILTIN_STORES.get(country)
     if builtin is None or number not in builtin:
-        # Spoza wbudowanej listy (inny kraj albo nowy sklep, np. Bialystok) -
-        # sprawdzamy na liscie z ikea.com, w jej zapisie numeru ('66' -> '066').
+        # Not on the built-in list (another country or a new store, e.g. Bialystok) -
+        # check against the list from ikea.com, using its number format ('66' -> '066').
         stores, error = get_store_catalog(country)
         number = _catalog_number(stores, number)
         if builtin is not None and number not in (stores or {}):
-            # Kraj z wbudowana lista: bez potwierdzenia nie dodajemy.
+            # Country with a built-in list: do not add without confirmation.
             return f"Nieznany ID sklepu '{safe_arg}'.\n\n" + format_stores_message()
         if stores is not None and number not in stores:
             return (
@@ -3313,8 +3316,8 @@ def handle_add_store_command(arg: str) -> str:
 
 
 def circular_online_warning(country) -> "str | None":
-    """Ostrzezenie dla kraju spoza CIRCULAR_ONLINE_COUNTRIES (sklep i tak
-    jest dodawany - IKEA moze w kazdej chwili uruchomic sprzedaz online)."""
+    """Warning for a country outside CIRCULAR_ONLINE_COUNTRIES (the store is
+    added anyway - IKEA may start online sales at any time)."""
     if country in CIRCULAR_ONLINE_COUNTRIES:
         return None
     safe_country = escape_html(country.upper())
@@ -3348,8 +3351,8 @@ def format_help_message() -> str:
 
 
 def handle_command(cmd: str, arg: str) -> str:
-    """Zwraca tekst odpowiedzi. Modyfikuje globalny SEARCH_TERMS/
-    SEARCH_ARTICLE_NUMBERS/STORE_IDS i zapisuje DYNAMIC_STATE, jesli trzeba."""
+    """Returns the reply text. Modifies the global SEARCH_TERMS/
+    SEARCH_ARTICLE_NUMBERS/STORE_IDS and saves DYNAMIC_STATE when needed."""
     global SEARCH_TERMS, SEARCH_ARTICLE_NUMBERS, STORE_IDS
 
     arg = arg.strip()
@@ -3450,33 +3453,33 @@ def handle_command(cmd: str, arg: str) -> str:
 
 
 def handle_telegram_updates(long_poll_seconds: int = 0) -> None:
-    """Sprawdza nowe wiadomosci od ostatniego razu i wykonuje komendy.
-    Ignoruje wiadomosci spoza czatu TELEGRAM_CHAT_ID i komendy z @nazwa
-    innego bota.
-    long_poll_seconds > 0: czeka na wiadomosci do tylu sekund (daemon)."""
+    """Checks for new messages since the last time and runs commands.
+    Ignores messages from outside the TELEGRAM_CHAT_ID chat and commands
+    with another bot's @name.
+    long_poll_seconds > 0: waits for messages up to that many seconds (daemon)."""
     offset = load_telegram_offset()
     updates = telegram_get_updates(offset, timeout=long_poll_seconds)
 
     max_update_id = offset - 1
     for update in updates:
         max_update_id = max(max_update_id, update.get("update_id", max_update_id))
-        # Tylko nowe wiadomosci: edycja starej komendy (edited_message) nie
-        # moze jej wykonac drugi raz. Offset i tak przesuwa sie dalej.
+        # New messages only: editing an old command (edited_message) must
+        # not run it a second time. The offset moves forward anyway.
         message = update.get("message")
         if not message:
             continue
 
         chat_id = message.get("chat", {}).get("id")
         if str(chat_id) != str(TELEGRAM_CHAT_ID):
-            continue  # nieautoryzowany nadawca - ignoruj
+            continue  # unauthorized sender - ignore
 
         text = (message.get("text") or "").strip()
         if not text.startswith("/"):
             continue
 
         parts = text.split(maxsplit=1)
-        # W grupach Telegram dokleja nazwe bota: /status@MojBot -> /status.
-        # Komenda z nazwa innego bota nie jest dla nas.
+        # In groups Telegram appends the bot name: /status@MojBot -> /status.
+        # A command with another bot's name is not for us.
         cmd, _, suffix = parts[0].partition("@")
         if suffix and not command_addressed_to_this_bot(suffix):
             continue
@@ -3491,21 +3494,21 @@ def handle_telegram_updates(long_poll_seconds: int = 0) -> None:
         try:
             telegram_send_message(reply, chat_id=chat_id, disable_preview=True)
         except Exception as exc:
-            log(f"Nie udalo sie odpowiedziec na Telegramie: {exc}", to_stderr=True)
+            log(f"Failed to reply on Telegram: {exc}", to_stderr=True)
 
     if updates:
         save_telegram_offset(max_update_id + 1)
 
 
-# ---------------- JITTER I WYKLADNICZY BACKOFF ----------------
-# Stan backoffu jest aktualizowany w kazdym cyklu. Daemon planuje wedlug
-# niego kolejne cykle; cron pomija odpalenia przed terminem (main()).
+# ---------------- JITTER AND EXPONENTIAL BACKOFF ----------------
+# The backoff state is updated in every cycle. The daemon schedules the next
+# cycles based on it; cron skips runs before the deadline (main()).
 
 
 def apply_jitter_percent(value: float, percent: float) -> float:
-    """Symetryczny jitter +/-percent%, wynik nigdy ujemny; percent <= 0
-    wylacza. Tylko dla normalnego interwalu - backoff uzywa
-    apply_backoff_jitter(), ktory nie skraca."""
+    """Symmetric +/-percent% jitter, result never negative; percent <= 0
+    disables it. Only for the normal interval - backoff uses
+    apply_backoff_jitter(), which never shortens."""
     if percent <= 0:
         return value
     jitter_fraction = random.uniform(-percent, percent) / 100.0
@@ -3513,24 +3516,24 @@ def apply_jitter_percent(value: float, percent: float) -> float:
 
 
 def compute_jittered_interval() -> float:
-    """CHECK_INTERVAL_SECONDS z symetrycznym jitterem (gdy brak backoffu)."""
+    """CHECK_INTERVAL_SECONDS with symmetric jitter (when there is no backoff)."""
     return apply_jitter_percent(CHECK_INTERVAL_SECONDS, CHECK_INTERVAL_JITTER_PERCENT)
 
 
 def effective_backoff_base_seconds() -> float:
-    """Pierwszy krok backoffu, nigdy krotszy niz CHECK_INTERVAL_SECONDS -
-    inaczej 403/429 zwiekszaloby czestotliwosc zapytan."""
+    """First backoff step, never shorter than CHECK_INTERVAL_SECONDS -
+    otherwise 403/429 would increase the request frequency."""
     return max(CHECK_INTERVAL_SECONDS, BACKOFF_BASE_SECONDS)
 
 
 def effective_backoff_cap_seconds() -> float:
-    """Cap backoffu, nigdy nizszy niz pierwszy krok (przy duzym interwale)."""
+    """Backoff cap, never lower than the first step (with a long interval)."""
     return max(effective_backoff_base_seconds(), BACKOFF_CAP_SECONDS)
 
 
 def apply_backoff_jitter(value: float, percent: float = BACKOFF_JITTER_PERCENT) -> float:
-    """Jitter tylko w gore: wynik w [value, value*(1+percent/100)], wiec nie
-    skraca wyliczonego minimum (backoff/Retry-After)."""
+    """Upward-only jitter: result in [value, value*(1+percent/100)], so it
+    never shortens the computed minimum (backoff/Retry-After)."""
     if percent <= 0:
         return value
     extra_fraction = random.uniform(0, percent) / 100.0
@@ -3538,22 +3541,22 @@ def apply_backoff_jitter(value: float, percent: float = BACKOFF_JITTER_PERCENT) 
 
 
 def compute_local_backoff_delay(failure_count: int) -> float:
-    """min(baza * 2^(failure_count-1), cap), bez Retry-After i jittera;
+    """min(base * 2^(failure_count-1), cap), without Retry-After and jitter;
     failure_count <= 0 -> 0.0."""
     if failure_count <= 0:
         return 0.0
     base = effective_backoff_base_seconds()
     cap = effective_backoff_cap_seconds()
-    # Cap jest osiagany po kilku krokach; ograniczony wykladnik chroni przed
-    # OverflowError przy duzym failure_count (dluga blokada, uszkodzony plik).
+    # The cap is reached after a few steps; a bounded exponent protects against
+    # OverflowError with a large failure_count (long block, corrupted file).
     delay = base * (2 ** min(failure_count - 1, 32))
     return min(delay, cap)
 
 
 def compute_next_allowed_check_delay(failure_count: int, retry_after_seconds=None) -> float:
-    """Opoznienie po failure_count kolejnych blokadach: max(lokalny backoff,
-    Retry-After), na koniec jitter w gore - wiec nigdy krocej niz ktorakolwiek
-    z tych wartosci."""
+    """Delay after failure_count consecutive blocks: max(local backoff,
+    Retry-After), then upward jitter - so never shorter than either
+    of these values."""
     local_delay = compute_local_backoff_delay(failure_count)
     if retry_after_seconds is not None and retry_after_seconds > local_delay:
         base_delay = retry_after_seconds
@@ -3565,9 +3568,9 @@ def compute_next_allowed_check_delay(failure_count: int, retry_after_seconds=Non
 
 
 def all_stores_blocked_by_403_429(store_errors: dict) -> bool:
-    """Utrata dostepu: STORE_IDS niepuste i kazdy sklep zawiodl wylacznie
-    przez 403/429. Inny blad (5xx, timeout, parsowanie) lub chocby jeden
-    sukces -> False."""
+    """Access lost: STORE_IDS non-empty and every store failed only
+    because of 403/429. Any other error (5xx, timeout, parsing) or even one
+    success -> False."""
     if not STORE_IDS or not store_errors:
         return False
     if len(store_errors) < len(STORE_IDS):
@@ -3576,14 +3579,14 @@ def all_stores_blocked_by_403_429(store_errors: dict) -> bool:
 
 
 def full_cycle_fetched_successfully(store_errors: dict) -> bool:
-    """Odzyskanie dostepu wymaga pelnego sukcesu: zadnego bledu sklepu."""
+    """Access restored requires full success: no store errors at all."""
     return not store_errors
 
 
 def update_blocking_backoff_state(store_errors: dict) -> BackoffState:
-    """Aktualizuje i zapisuje globalny backoff na podstawie bledow cyklu.
-    Blokada 403/429 zwieksza failure_count; cykl bez blokady (nawet z innymi
-    bledami) resetuje stan. Zwraca zapisany BackoffState."""
+    """Updates and saves the global backoff based on the cycle's errors.
+    A 403/429 block increases failure_count; a cycle without a block (even with
+    other errors) resets the state. Returns the saved BackoffState."""
     state = get_blocking_backoff_state()
 
     blocked_errors = [
@@ -3592,7 +3595,7 @@ def update_blocking_backoff_state(store_errors: dict) -> BackoffState:
 
     if blocked_errors:
         blocked_codes = sorted({exc.status_code for exc in blocked_errors})
-        # Najdluzszy Retry-After z cyklu (sklepy moga dostac rozne).
+        # Longest Retry-After in the cycle (stores may get different ones).
         retry_after_candidates = [
             exc.retry_after_seconds for exc in blocked_errors
             if exc.retry_after_seconds is not None
@@ -3614,16 +3617,16 @@ def update_blocking_backoff_state(store_errors: dict) -> BackoffState:
             f"{retry_after_seconds:.0f}s" if retry_after_seconds is not None else "brak"
         )
         log(
-            f"Blokada/rate limit HTTP {', '.join(str(c) for c in blocked_codes)}: "
-            f"porazka #{failure_count}. Lokalny backoff: {local_delay:.0f}s; "
-            f"Retry-After: {retry_after_txt}; nastepna proba nie wcześniej niż "
-            f"za {final_delay:.0f}s.",
+            f"Block/rate limit HTTP {', '.join(str(c) for c in blocked_codes)}: "
+            f"failure #{failure_count}. Local backoff: {local_delay:.0f}s; "
+            f"Retry-After: {retry_after_txt}; next attempt no sooner than "
+            f"in {final_delay:.0f}s.",
             to_stderr=True,
         )
     elif state.failure_count:
         log(
-            "Pobranie bez blokady/rate limitu - resetuje globalny stan backoffu "
-            f"(byl na porazce #{state.failure_count})."
+            "Fetch without block/rate limit - resetting the global backoff state "
+            f"(was at failure #{state.failure_count})."
         )
         state = BackoffState()
 
@@ -3632,7 +3635,7 @@ def update_blocking_backoff_state(store_errors: dict) -> BackoffState:
 
 
 def _enabled_channels() -> list:
-    """Wlaczone kanaly ('email', 'telegram') w stalej kolejnosci."""
+    """Enabled channels ('email', 'telegram') in a fixed order."""
     channels = []
     if EMAIL_ENABLED:
         channels.append("email")
@@ -3642,8 +3645,8 @@ def _enabled_channels() -> list:
 
 
 def new_cycle_summary() -> dict:
-    """Puste podsumowanie cyklu. matches/new_offers zostaja None, dopoki
-    cykl nie policzy dopasowan."""
+    """Empty cycle summary. matches/new_offers stay None until the
+    cycle counts the matches."""
     return {
         "exit_code": None,
         "outcome": None,
@@ -3657,27 +3660,27 @@ def new_cycle_summary() -> dict:
     }
 
 
-# Podsumowanie ostatniego cyklu (run_ikea_check_cycle()) dla wiadomosci po /sprawdz.
+# Summary of the last cycle (run_ikea_check_cycle()) for the message after /sprawdz.
 LAST_CYCLE_SUMMARY: dict = new_cycle_summary()
 
 
 def run_ikea_check_cycle() -> int:
-    """Jeden cykl: pobranie ofert, backoff i alert o dostepie, dostawa per
-    kanal, a na koncu jedna aktualizacja bloku 'health' (alert o dluzszej
-    awarii monitora). Nieoczekiwany wyjatek jest logowany i liczony jako
-    nieudany cykl, zeby nie przerwac petli daemona.
+    """One cycle: fetching offers, backoff and access alert, delivery per
+    channel, and finally a single update of the 'health' block (monitor
+    failure alert). An unexpected exception is logged and counted as a
+    failed cycle, so it does not break the daemon loop.
 
-    Kod wyjscia: 0 - sukces/brak nowych ofert; 1 - zaden sklep nie pobrany,
-    blad odczytu stanu albo nieoczekiwany blad; 2 - ktorys kanal zawiodl
-    (postep zapisany); 3 - blad zapisu pliku stanu. Podsumowanie cyklu
-    (dla /sprawdz) zostaje w LAST_CYCLE_SUMMARY."""
+    Exit code: 0 - success/no new offers; 1 - no store fetched,
+    state read error or unexpected error; 2 - some channel failed
+    (progress saved); 3 - state file write error. The cycle summary
+    (for /sprawdz) is kept in LAST_CYCLE_SUMMARY."""
     global LAST_CYCLE_SUMMARY
     LAST_CYCLE_SUMMARY = new_cycle_summary()
     try:
         exit_code, outcome, error_description = _run_check_cycle()
     except Exception as exc:
         log(
-            f"Nieoczekiwany blad cyklu sprawdzania ofert: {exception_text(exc)}\n"
+            f"Unexpected error in the offer check cycle: {exception_text(exc)}\n"
             f"{traceback.format_exc()}",
             to_stderr=True,
         )
@@ -3688,30 +3691,30 @@ def run_ikea_check_cycle() -> int:
     try:
         update_health_state(outcome, error_description)
     except Exception as exc:
-        log(f"Blad aktualizacji stanu monitora (blok 'health'): {exception_text(exc)}", to_stderr=True)
+        log(f"Error updating the monitor state ('health' block): {exception_text(exc)}", to_stderr=True)
     return exit_code
 
 
 def _outcome_with_state_error(fetch_outcome: str, fetch_error, state_error: str) -> tuple:
-    """(wynik, opis) po bledzie pliku stanu: cykl jest nieudany, chyba ze i
-    tak byl pominiety (brak sklepow)."""
+    """(outcome, description) after a state file error: the cycle failed, unless
+    it was skipped anyway (no stores)."""
     if fetch_outcome == CYCLE_SKIPPED:
         return CYCLE_SKIPPED, None
     return CYCLE_UNHEALTHY, "; ".join(part for part in (fetch_error, state_error) if part)
 
 
 def _run_check_cycle() -> tuple:
-    """Wlasciwy cykl run_ikea_check_cycle(). Zwraca (kod wyjscia, wynik dla
-    bloku 'health', opis bledu albo None). 'pending' w STATE_FILE pamieta,
-    ktore kanaly juz dostarczyly oferte, wiec ponowienie idzie tylko do
-    brakujacych; do 'seen' oferta trafia po dostarczeniu wszystkimi
-    aktywnymi kanalami. Bledy kanalow (kod 2) nie psuja wyniku - alert i
-    tak nie mialby jak dojsc."""
+    """The actual cycle of run_ikea_check_cycle(). Returns (exit code, outcome for
+    the 'health' block, error description or None). 'pending' in STATE_FILE remembers
+    which channels have already delivered an offer, so a retry goes only to the
+    missing ones; an offer moves to 'seen' after delivery through all
+    active channels. Channel errors (code 2) do not spoil the outcome - the alert
+    would have no way to get through anyway."""
     summary = LAST_CYCLE_SUMMARY
     if not SEARCH_TERMS and not SEARCH_ARTICLE_NUMBERS:
         log(
-            "Brak aktywnych slow kluczowych i numerow artykulow - "
-            "monitoring ofert jest wstrzymany."
+            "No active keywords or article numbers - "
+            "offer monitoring is paused."
         )
         summary["skip_reason"] = "brak slow kluczowych i numerow artykulow"
         return 0, CYCLE_SKIPPED, None
@@ -3724,16 +3727,16 @@ def _run_check_cycle() -> tuple:
     try:
         content, store_errors = fetch_all_offers()
     except Exception as exc:
-        log(f"Blad zapytania do API: {exc}", to_stderr=True)
+        log(f"API request error: {exc}", to_stderr=True)
         return 1, CYCLE_UNHEALTHY, f"blad zapytania do API: {exception_text(exc)}"
 
     update_blocking_backoff_state(store_errors)
     summary["failed_store_ids"] = [str(store_id) for store_id in store_errors]
 
-    # Alert o dostepie dziala w cron i daemon (stan jest trwaly).
+    # The access alert works in cron and daemon (the state is persistent).
     if not STORE_IDS:
-        # Nic nie sprawdzono - taki przebieg nie moze ani potwierdzic, ani
-        # wyczyscic stanu alertu (ani stanu 'health').
+        # Nothing was checked - such a run can neither confirm nor
+        # clear the alert state (nor the 'health' state).
         fetch_outcome, fetch_error = CYCLE_SKIPPED, None
     elif all_stores_blocked_by_403_429(store_errors):
         blocked_status_code = sorted({
@@ -3742,7 +3745,7 @@ def _run_check_cycle() -> tuple:
         })[-1]
         summary["blocked_status_code"] = blocked_status_code
         handle_access_notification_state(True, blocked_status_code)
-        # Pelna blokada ma wlasny alert o dostepie - bez podwojnego alertu.
+        # A full block has its own access alert - no double alert.
         fetch_outcome, fetch_error = CYCLE_SKIPPED, None
     elif full_cycle_fetched_successfully(store_errors):
         handle_access_notification_state(False, None)
@@ -3753,22 +3756,22 @@ def _run_check_cycle() -> tuple:
 
     if store_errors and len(store_errors) >= len(STORE_IDS):
         log(
-            "Nie udalo sie pobrac ofert z zadnego sklepu "
-            f"({len(store_errors)}/{len(STORE_IDS)}). Przerywam cykl.",
+            "Failed to fetch offers from any store "
+            f"({len(store_errors)}/{len(STORE_IDS)}). Aborting the cycle.",
             to_stderr=True,
         )
         return 1, fetch_outcome, fetch_error
 
     if store_errors:
         log(
-            f"Nie udalo sie pobrac {len(store_errors)}/{len(STORE_IDS)} sklepow "
-            f"({', '.join(str(sid) for sid in store_errors)}) - kontynuuje z pozostalymi.",
+            f"Failed to fetch {len(store_errors)}/{len(STORE_IDS)} stores "
+            f"({', '.join(str(sid) for sid in store_errors)}) - continuing with the rest.",
             to_stderr=True,
         )
 
     matching_offers = flatten_matching_offers(content)
     if STORE_IDS:
-        # Tu co najmniej jeden sklep jest pobrany - jest co pokazac w /oferty.
+        # Here at least one store has been fetched - there is something to show in /oferty.
         record_last_matches(matching_offers, list(store_errors))
         summary["matches"] = len(matching_offers)
     current_uuids = {o["offer_uuid"] for o in matching_offers if o.get("offer_uuid")}
@@ -3776,9 +3779,9 @@ def _run_check_cycle() -> tuple:
     try:
         state = load_seen_state()
     except (OSError, ValueError, TypeError, AttributeError) as exc:
-        # ValueError obejmuje JSONDecodeError; TypeError/AttributeError -
-        # poprawny JSON o zlej strukturze (np. lista zamiast obiektu).
-        log(f"Blad odczytu pliku stanu: {exc}", to_stderr=True)
+        # ValueError covers JSONDecodeError; TypeError/AttributeError -
+        # valid JSON with a wrong structure (e.g. a list instead of an object).
+        log(f"State file read error: {exc}", to_stderr=True)
         return (1, *_outcome_with_state_error(
             fetch_outcome, fetch_error, f"plik stanu (odczyt): {exception_text(exc)}"
         ))
@@ -3791,29 +3794,29 @@ def _run_check_cycle() -> tuple:
         try:
             save_seen_state(current_uuids, {})
         except OSError as exc:
-            log(f"Blad zapisu pliku stanu: {exc}", to_stderr=True)
+            log(f"State file write error: {exc}", to_stderr=True)
             return (3, *_outcome_with_state_error(
                 fetch_outcome, fetch_error, f"plik stanu (zapis): {exception_text(exc)}"
             ))
         log(
-            "Pierwsze uruchomienie: zapisano stan bez wysylania alertu. "
-            f"Znaleziono dopasowan: {len(matching_offers)}."
+            "First run: state saved without sending an alert. "
+            f"Matches found: {len(matching_offers)}."
         )
         summary.update(new_offers=0, first_run=True)
         return 0, fetch_outcome, fetch_error
 
-    # Oferty znikniete z API wypadaja z pending - tylko przy komplecie
-    # danych ze wszystkich sklepow; przy czesciowym cyklu oferta
-    # niedostepnego sklepu moze nadal istniec.
+    # Offers that disappeared from the API drop out of pending - only with complete
+    # data from all stores; in a partial cycle an offer from an
+    # unavailable store may still exist.
     if not store_errors:
         pending = {uuid: ch for uuid, ch in pending.items() if uuid in current_uuids}
 
-    # Licza sie tylko aktualnie wlaczone kanaly, wiec wylaczenie kanalu nie
-    # zostawia ofert w pending na zawsze.
+    # Only currently enabled channels count, so disabling a channel does not
+    # leave offers in pending forever.
     active_channels = _enabled_channels()
     active_channels_set = set(active_channels)
 
-    # Oferty, ktorych co najmniej jeden aktywny kanal jeszcze nie dostarczyl.
+    # Offers that at least one active channel has not delivered yet.
     new_offers = []
     for o in matching_offers:
         uuid = o.get("offer_uuid")
@@ -3829,7 +3832,7 @@ def _run_check_cycle() -> tuple:
 
     any_channel_failed = False
     if new_offers:
-        # Kazdy kanal dostaje tylko oferty, ktorych jeszcze nie dostarczyl.
+        # Each channel gets only the offers it has not delivered yet.
         for channel in active_channels:
             channel_offers = [
                 o for o in new_offers
@@ -3846,7 +3849,7 @@ def _run_check_cycle() -> tuple:
                     send_telegram(channel_offers)
             except Exception as exc:
                 channel_error = str(exc)
-                log(f"Blad wysylki powiadomienia ({channel}: {channel_error})", to_stderr=True)
+                log(f"Error sending notification ({channel}: {channel_error})", to_stderr=True)
                 any_channel_failed = True
 
             if channel_error is None:
@@ -3856,13 +3859,13 @@ def _run_check_cycle() -> tuple:
                     if channel not in already:
                         pending[uuid] = sorted(set(already) | {channel})
 
-    # Promocja do seen, gdy dostarczyly wszystkie aktywne kanaly - takze bez
-    # nowych ofert (np. po wylaczeniu kanalu, ktory zawodzil).
+    # Promotion to seen once all active channels have delivered - also without
+    # new offers (e.g. after disabling a channel that kept failing).
     if active_channels_set:
         newly_seen = set()
         for uuid, delivered_channels in list(pending.items()):
-            # Przy czesciowym cyklu nie promujemy ofert niewidocznych w tym
-            # cyklu - ich sklep mogl wlasnie nie odpowiedziec.
+            # In a partial cycle we do not promote offers not visible in this
+            # cycle - their store may simply have failed to respond.
             if store_errors and uuid not in current_uuids:
                 continue
 
@@ -3875,40 +3878,40 @@ def _run_check_cycle() -> tuple:
     try:
         save_seen_state(seen_uuids, pending)
     except OSError as exc:
-        log(f"Blad zapisu pliku stanu: {exc}", to_stderr=True)
+        log(f"State file write error: {exc}", to_stderr=True)
         return (3, *_outcome_with_state_error(
             fetch_outcome, fetch_error, f"plik stanu (zapis): {exception_text(exc)}"
         ))
 
     if any_channel_failed:
-        # Postep sprawnych kanalow jest juz zapisany.
+        # The progress of working channels is already saved.
         return 2, fetch_outcome, fetch_error
 
     if new_offers:
-        log(f"Wyslano powiadomienie: {len(new_offers)} nowa(e) oferta(y).")
+        log(f"Notification sent: {len(new_offers)} new offer(s).")
     else:
-        log(f"Brak nowych ofert (aktualnie widocznych dopasowan: {len(matching_offers)}).")
+        log(f"No new offers (currently visible matches: {len(matching_offers)}).")
 
     return 0, fetch_outcome, fetch_error
 
 
 def request_shutdown(signum=None, frame=None) -> None:
-    """Handler SIGTERM/SIGINT: ustawia SHUTDOWN_EVENT, petla daemona konczy
-    sie po biezacym przebiegu."""
+    """SIGTERM/SIGINT handler: sets SHUTDOWN_EVENT, the daemon loop ends
+    after the current pass."""
     SHUTDOWN_EVENT.set()
 
 
 def install_shutdown_signal_handlers() -> None:
-    """Instaluje handlery SIGTERM/SIGINT - tylko z run_daemon(), nigdy przy imporcie."""
+    """Installs SIGTERM/SIGINT handlers - only from run_daemon(), never on import."""
     signal.signal(signal.SIGTERM, request_shutdown)
     signal.signal(signal.SIGINT, request_shutdown)
 
 
 def seconds_until_next_allowed_check(state: BackoffState, now_wall_clock=None) -> "float | None":
-    """Sekundy od teraz do zapisanego next_allowed_check_at (czas scienny).
-    None - brak aktywnego backoffu; 0.0 - termin juz minal (np. dlugi
-    postoj uslugi), sprawdzamy od razu. Jedyne miejsce liczace roznice
-    time.time(); petla daemona odlicza dalej zegarem monotonicznym."""
+    """Seconds from now to the saved next_allowed_check_at (wall clock time).
+    None - no active backoff; 0.0 - the deadline has already passed (e.g. a long
+    service downtime), we check right away. The only place computing the
+    time.time() difference; the daemon loop keeps counting with a monotonic clock."""
     if state.next_allowed_check_at is None:
         return None
     now_wall_clock = time.time() if now_wall_clock is None else now_wall_clock
@@ -3917,8 +3920,8 @@ def seconds_until_next_allowed_check(state: BackoffState, now_wall_clock=None) -
 
 
 def blocking_backoff_active(now_wall_clock=None) -> "float | None":
-    """Sekundy do konca trwalego backoffu po 403/429 albo None, gdy
-    zapytanie do IKEA jest juz dozwolone (brak backoffu lub termin minal)."""
+    """Seconds until the end of the persistent backoff after 403/429, or None when
+    a request to IKEA is already allowed (no backoff or the deadline has passed)."""
     remaining = seconds_until_next_allowed_check(get_blocking_backoff_state(), now_wall_clock)
     if remaining is None or remaining <= 0:
         return None
@@ -3926,21 +3929,21 @@ def blocking_backoff_active(now_wall_clock=None) -> "float | None":
 
 
 def log_cron_backoff_skip(remaining_seconds: float) -> None:
-    """Komunikat o pominieciu sprawdzenia w trybie cron z powodu backoffu."""
+    """Message about skipping a check in cron mode because of backoff."""
     state = get_blocking_backoff_state()
     until_txt = format_local_timestamp(state.next_allowed_check_at)
     log(
-        f"Aktywny backoff po blokadzie/rate limicie (porazka #{state.failure_count} "
-        f"z rzedu, ostatni HTTP {state.last_status_code}) - pomijam sprawdzanie "
-        f"ofert do {until_txt} (jeszcze {remaining_seconds:.0f}s), bez zapytania do IKEA."
+        f"Backoff active after block/rate limit (failure #{state.failure_count} "
+        f"in a row, last HTTP {state.last_status_code}) - skipping the offer "
+        f"check until {until_txt} ({remaining_seconds:.0f}s left), no request to IKEA."
     )
 
 
-# ---------------- OKNO GODZINOWE SPRAWDZANIA (CHECK_HOURS) ----------------
-# Czas lokalny serwera. now (datetime) mozna wstrzyknac w testach.
+# ---------------- CHECK HOURS WINDOW (CHECK_HOURS) ----------------
+# Server local time. now (datetime) can be injected in tests.
 
 def format_check_hours() -> str:
-    """'8:00-22:00' albo 'bez ograniczen'."""
+    """'8:00-22:00' or 'bez ograniczen'."""
     if CHECK_HOURS is None:
         return "bez ograniczen"
     start, end = CHECK_HOURS
@@ -3948,7 +3951,7 @@ def format_check_hours() -> str:
 
 
 def within_check_hours(now=None) -> bool:
-    """Czy wolno teraz sprawdzac oferty (zawsze, gdy CHECK_HOURS puste)."""
+    """Whether offers may be checked now (always, when CHECK_HOURS is empty)."""
     if CHECK_HOURS is None:
         return True
     hour = (datetime.now() if now is None else now).hour
@@ -3959,8 +3962,8 @@ def within_check_hours(now=None) -> bool:
 
 
 def seconds_until_check_hours_open(now=None) -> float:
-    """Sekundy do otwarcia okna CHECK_HOURS (0, gdy otwarte). Roznica
-    znacznikow czasu, a nie dat, wiec zmiana czasu letniego jej nie psuje."""
+    """Seconds until the CHECK_HOURS window opens (0 when open). A difference of
+    timestamps rather than dates, so a daylight saving time change does not break it."""
     now = datetime.now() if now is None else now
     if within_check_hours(now):
         return 0.0
@@ -3971,16 +3974,16 @@ def seconds_until_check_hours_open(now=None) -> float:
 
 
 def check_hours_opening_text() -> str:
-    """Czas najblizszego otwarcia okna do logow i odpowiedzi."""
+    """Time of the next window opening, for logs and replies."""
     return format_local_timestamp(time.time() + seconds_until_check_hours_open())
 
 
-# ---------------- /sprawdz - SPRAWDZENIE NA ZADANIE ----------------
+# ---------------- /sprawdz - ON-DEMAND CHECK ----------------
 
 def seconds_until_forced_check_allowed(now_wall_clock=None) -> float:
-    """Ile sekund do konca MIN_CHECK_INTERVAL_SECONDS od startu ostatniego
-    sprawdzenia (0 - wolno). Start "w przyszlosci" (cofniety zegar) blokuje
-    najwyzej na pelny odstep, nie na godziny."""
+    """Seconds until MIN_CHECK_INTERVAL_SECONDS since the start of the last
+    check has elapsed (0 - allowed). A start "in the future" (clock set back) blocks
+    for at most the full interval, not for hours."""
     last_started = get_last_check_started_at()
     if last_started is None:
         return 0.0
@@ -3990,9 +3993,9 @@ def seconds_until_forced_check_allowed(now_wall_clock=None) -> float:
 
 
 def request_forced_check(now_wall_clock=None) -> str:
-    """Obsluga /sprawdz: ustawia FORCE_CHECK_REQUESTED, chyba ze trwa
-    backoff po 403/429, od startu ostatniego sprawdzenia minelo mniej niz
-    MIN_CHECK_INTERVAL_SECONDS albo prosba juz czeka. Zwraca odpowiedz."""
+    """Handles /sprawdz: sets FORCE_CHECK_REQUESTED, unless a backoff after
+    403/429 is in progress, less than MIN_CHECK_INTERVAL_SECONDS has passed since
+    the start of the last check, or a request is already waiting. Returns the reply."""
     if FORCE_CHECK_REQUESTED.is_set():
         return "Sprawdzenie ofert jest juz zaplanowane - wynik przyjdzie w osobnej wiadomosci."
     now_wall_clock = time.time() if now_wall_clock is None else now_wall_clock
@@ -4014,17 +4017,17 @@ def request_forced_check(now_wall_clock=None) -> str:
             f"{format_local_timestamp(now_wall_clock + wait_seconds)}."
         )
     FORCE_CHECK_REQUESTED.set()
-    log("Telegram: zadanie sprawdzenia ofert od razu (/sprawdz).")
+    log("Telegram: request to check offers right away (/sprawdz).")
     return "Sprawdzam oferty teraz, wynik przyjdzie w osobnej wiadomosci."
 
 
 def _escaped_error_text(error) -> str:
-    """Opis bledu do wiadomosci Telegrama: bez sekretow i URL, escapowany."""
+    """Error description for a Telegram message: no secrets or URLs, escaped."""
     return escape_html(sanitize_error_description(error or "nieznany blad"))
 
 
 def format_forced_check_summary(summary: dict) -> str:
-    """Krotkie podsumowanie cyklu na zadanie (LAST_CYCLE_SUMMARY)."""
+    """Short summary of an on-demand cycle (LAST_CYCLE_SUMMARY)."""
     if summary.get("skip_reason"):
         return f"Sprawdzenie pominiete: {escape_html(summary['skip_reason'])}."
     if summary.get("blocked_status_code") is not None:
@@ -4058,7 +4061,7 @@ def format_forced_check_summary(summary: dict) -> str:
 
 
 def send_forced_check_summary() -> None:
-    """Wysyla podsumowanie cyklu na TELEGRAM_CHAT_ID; blad tylko w logu."""
+    """Sends the cycle summary to TELEGRAM_CHAT_ID; an error goes only to the log."""
     if not TELEGRAM_ENABLED:
         return
     try:
@@ -4066,13 +4069,13 @@ def send_forced_check_summary() -> None:
             format_forced_check_summary(LAST_CYCLE_SUMMARY), disable_preview=True
         )
     except Exception as exc:
-        log(f"Nie udalo sie wyslac wyniku /sprawdz: {exception_text(exc)}", to_stderr=True)
+        log(f"Failed to send the /sprawdz result: {exception_text(exc)}", to_stderr=True)
 
 
 def run_check_cycle_now(forced: bool) -> int:
-    """Cykl IKEA; po cyklu na zadanie (/sprawdz) idzie jego podsumowanie."""
+    """IKEA cycle; an on-demand cycle (/sprawdz) is followed by its summary."""
     if forced:
-        log("Sprawdzanie ofert na zadanie (/sprawdz).")
+        log("On-demand offer check (/sprawdz).")
     exit_code = run_ikea_check_cycle()
     if forced:
         send_forced_check_summary()
@@ -4080,22 +4083,22 @@ def run_check_cycle_now(forced: bool) -> int:
 
 
 def telegram_long_poll_timeout(seconds_until_check: float) -> int:
-    """Timeout long pollingu: TELEGRAM_LONG_POLL_SECONDS, ale nie dluzej niz
-    do nastepnego sprawdzenia IKEA (w gore do pelnej sekundy), zeby
-    harmonogram ofert nie przesuwal sie o wiecej niz ok. 1 s."""
+    """Long polling timeout: TELEGRAM_LONG_POLL_SECONDS, but no longer than
+    until the next IKEA check (rounded up to a full second), so that the
+    offer schedule does not shift by more than about 1 s."""
     return min(TELEGRAM_LONG_POLL_SECONDS, max(0, math.ceil(seconds_until_check)))
 
 
 def run_daemon() -> int:
-    """Petla trybu daemon: Telegram czesto, oferty IKEA rzadziej. Interwaly
-    sa odliczane time.monotonic(), zeby skoki zegara (NTP) ich nie
-    zmienialy; trwaly termin backoffu (czas scienny) jest przeliczany na
-    sekundy przy starcie i po kazdym cyklu. Z long pollingiem czeka na
-    komendy w samym getUpdates zamiast w SHUTDOWN_EVENT.wait(). Termin
-    przypadajacy poza CHECK_HOURS czeka na otwarcie okna; /sprawdz
-    uruchamia cykl od razu. Po SIGTERM/SIGINT konczy sie bez nowego cyklu
-    (po biezacym zapytaniu long pollingu albo trwajacym cyklu IKEA) i
-    zwraca 0."""
+    """Daemon mode loop: Telegram often, IKEA offers less often. Intervals
+    are counted with time.monotonic(), so clock jumps (NTP) do not
+    change them; the persistent backoff deadline (wall clock time) is converted to
+    seconds at startup and after every cycle. With long polling it waits for
+    commands in getUpdates itself instead of in SHUTDOWN_EVENT.wait(). A deadline
+    falling outside CHECK_HOURS waits for the window to open; /sprawdz
+    starts a cycle right away. After SIGTERM/SIGINT it ends without a new cycle
+    (after the current long polling request or the ongoing IKEA cycle) and
+    returns 0."""
     install_shutdown_signal_handlers()
     long_polling = TELEGRAM_ENABLED and TELEGRAM_LONG_POLL_SECONDS > 0
     if not TELEGRAM_ENABLED:
@@ -4105,39 +4108,39 @@ def run_daemon() -> int:
     else:
         telegram_txt = f"Telegram co {TELEGRAM_POLL_INTERVAL_SECONDS}s"
     log(
-        f"Start w trybie daemon (IKEA co ~{CHECK_INTERVAL_SECONDS}s "
-        f"+/-{CHECK_INTERVAL_JITTER_PERCENT}% jitter, okno CHECK_HOURS: "
+        f"Starting in daemon mode (IKEA every ~{CHECK_INTERVAL_SECONDS}s "
+        f"+/-{CHECK_INTERVAL_JITTER_PERCENT}% jitter, CHECK_HOURS window: "
         f"{format_check_hours()}, {telegram_txt})."
     )
 
-    # Restart nie resetuje aktywnego backoffu - respektujemy zapisany termin.
+    # A restart does not reset an active backoff - we respect the saved deadline.
     persisted_state = get_blocking_backoff_state()
     persisted_delay = seconds_until_next_allowed_check(persisted_state)
     if persisted_delay is not None:
         next_check_interval = persisted_delay
         log(
-            f"Wznawiam po restarcie z aktywnym backoffem (porazka "
-            f"#{persisted_state.failure_count} z rzedu, HTTP "
-            f"{persisted_state.last_status_code}) - nastepna proba za "
+            f"Resuming after restart with an active backoff (failure "
+            f"#{persisted_state.failure_count} in a row, HTTP "
+            f"{persisted_state.last_status_code}) - next attempt in "
             f"{next_check_interval:.0f}s."
         )
     else:
         next_check_interval = compute_jittered_interval()
 
-    # Pierwsze sprawdzenie ofert dopiero po next_check_interval, nie od razu.
+    # The first offer check only after next_check_interval, not right away.
     last_ikea_check_monotonic = time.monotonic()
-    # Log o zamknietym oknie CHECK_HOURS raz na kazde zamkniecie.
+    # Log about the closed CHECK_HOURS window once per closing.
     closed_window_logged = False
 
     while not SHUTDOWN_EVENT.is_set():
-        # Bez long pollingu i po bledzie Telegrama (backoff) czekamy pelny
+        # Without long polling and after a Telegram error (backoff) we wait the full
         # TELEGRAM_POLL_INTERVAL_SECONDS.
         long_poll_succeeded = False
         if TELEGRAM_ENABLED:
             long_poll_seconds = 0
             if long_polling:
-                # Przy zamknietym oknie CHECK_HOURS liczy sie czas do jego
-                # otwarcia - minionego terminu nie, inaczej poll co ~1 s.
+                # With the CHECK_HOURS window closed, the time until it opens
+                # counts - not a past deadline, otherwise we would poll every ~1 s.
                 long_poll_seconds = telegram_long_poll_timeout(max(
                     next_check_interval - (time.monotonic() - last_ikea_check_monotonic),
                     seconds_until_check_hours_open(),
@@ -4147,21 +4150,21 @@ def run_daemon() -> int:
                 handle_telegram_updates(long_poll_seconds=long_poll_seconds)
                 long_poll_succeeded = long_polling
             except Exception as exc:
-                log(f"Blad obslugi komend Telegrama: {exc}", to_stderr=True)
+                log(f"Error handling Telegram commands: {exc}", to_stderr=True)
 
         if SHUTDOWN_EVENT.is_set():
             break
 
-        # /sprawdz uruchamia cykl od razu (takze poza CHECK_HOURS);
-        # harmonogram liczy sie potem od nowa.
+        # /sprawdz starts a cycle right away (also outside CHECK_HOURS);
+        # the schedule is then counted anew.
         forced = FORCE_CHECK_REQUESTED.is_set()
         check_due = time.monotonic() - last_ikea_check_monotonic >= next_check_interval
         if check_due and not forced and not within_check_hours():
-            # Termin minal, ale okno zamkniete: cykl ruszy po otwarciu.
+            # The deadline has passed, but the window is closed: the cycle starts after it opens.
             if not closed_window_logged:
                 log(
-                    f"Poza oknem sprawdzania CHECK_HOURS ({format_check_hours()}) - "
-                    "sprawdzanie ofert wstrzymane do otwarcia okna "
+                    f"Outside the CHECK_HOURS window ({format_check_hours()}) - "
+                    "offer checks paused until the window opens "
                     f"({check_hours_opening_text()})."
                 )
                 closed_window_logged = True
@@ -4170,24 +4173,24 @@ def run_daemon() -> int:
             FORCE_CHECK_REQUESTED.clear()
             closed_window_logged = False
             run_check_cycle_now(forced)
-            # Znacznik po cyklu, zeby czas pobierania nie skracal interwalu.
+            # Timestamp after the cycle, so the fetch time does not shorten the interval.
             last_ikea_check_monotonic = time.monotonic()
 
             backoff_state = get_blocking_backoff_state()
             if backoff_state.failure_count > 0:
-                # Termin zapisal juz cykl; przeliczamy go na zegar tej petli.
+                # The cycle has already saved the deadline; we convert it to this loop's clock.
                 next_check_interval = seconds_until_next_allowed_check(backoff_state) or 0.0
                 log(
-                    f"Backoff aktywny (porazka #{backoff_state.failure_count} z rzedu, "
-                    f"HTTP {backoff_state.last_status_code}) - nastepna proba za "
+                    f"Backoff active (failure #{backoff_state.failure_count} in a row, "
+                    f"HTTP {backoff_state.last_status_code}) - next attempt in "
                     f"{next_check_interval:.0f}s."
                 )
             else:
                 next_check_interval = compute_jittered_interval()
-                log(f"Nastepne sprawdzenie ofert za {next_check_interval:.0f}s.")
+                log(f"Next offer check in {next_check_interval:.0f}s.")
 
         if long_poll_succeeded:
-            # Long poll juz czekal; dobijamy tylko do minimalnego odstepu.
+            # The long poll has already waited; we only top up to the minimum interval.
             wait_seconds = max(
                 0.0,
                 TELEGRAM_LONG_POLL_MIN_INTERVAL_SECONDS
@@ -4195,36 +4198,36 @@ def run_daemon() -> int:
             )
         else:
             wait_seconds = TELEGRAM_POLL_INTERVAL_SECONDS
-        # wait() budzi sie od razu po ustawieniu SHUTDOWN_EVENT (sleep() nie).
+        # wait() wakes up right after SHUTDOWN_EVENT is set (sleep() does not).
         SHUTDOWN_EVENT.wait(wait_seconds)
 
-    log("Zatrzymywanie (SIGTERM/SIGINT) - koncze petle daemona bez uruchamiania nowego cyklu.")
+    log("Stopping (SIGTERM/SIGINT) - ending the daemon loop without starting a new cycle.")
     return 0
 
 
 def warn_if_systemd_without_daemon_mode() -> None:
-    """Ostrzega, gdy proces dziala pod systemd (INVOCATION_ID), a RUN_MODE
-    nie jest 'daemon': jedno przejscie i exit 0 moze sprawic, ze systemd
-    nie zrestartuje uslugi."""
+    """Warns when the process runs under systemd (INVOCATION_ID) but RUN_MODE
+    is not 'daemon': a single pass and exit 0 may cause systemd
+    not to restart the service."""
     if os.environ.get("INVOCATION_ID") and RUN_MODE != "daemon":
         log(
-            "UWAGA: proces zostal odpalony przez systemd, ale RUN_MODE w "
-            f"{CONFIG_FILE} nie jest ustawiony na 'daemon' (aktualnie: "
-            f"'{RUN_MODE}'). Skrypt wykona jedno przejscie typu 'cron' i "
-            "zakonczy sie ze statusem 0 - systemd (Type=simple) moze uznac "
-            "to za normalne zakonczenie i NIE zrestartuje uslugi. Ustaw "
-            f"RUN_MODE=daemon w {CONFIG_FILE}, jesli chcesz uzywac tego "
-            "skryptu jako usluge systemd.",
+            "WARNING: the process was started by systemd, but RUN_MODE in "
+            f"{CONFIG_FILE} is not set to 'daemon' (currently: "
+            f"'{RUN_MODE}'). The script will do a single 'cron' pass and "
+            "exit with status 0 - systemd (Type=simple) may treat "
+            "this as a normal exit and will NOT restart the service. Set "
+            f"RUN_MODE=daemon in {CONFIG_FILE} if you want to use this "
+            "script as a systemd service.",
             to_stderr=True,
         )
 
 
 def make_console_output_safe() -> None:
-    """Log nie moze wywrocic skryptu przez znak spoza kodowania konsoli.
-    Na Windowsie stdout przekierowany do pliku (Harmonogram zadan) ma
-    kodowanie ANSI (np. cp1250), w ktorym nie ma np. emoji z nazwy
-    produktu albo komendy Telegrama; zamiast UnicodeEncodeError taki znak
-    trafia do logu jako \\uXXXX. Przy UTF-8 (Linux, WSL) nic sie nie zmienia."""
+    """A log must not crash the script with a character outside the console encoding.
+    On Windows, stdout redirected to a file (Task Scheduler) has an
+    ANSI encoding (e.g. cp1250) that lacks e.g. emoji from a product
+    name or a Telegram command; instead of UnicodeEncodeError such a character
+    goes to the log as \\uXXXX. With UTF-8 (Linux, WSL) nothing changes."""
     for stream in (sys.stdout, sys.stderr):
         reconfigure = getattr(stream, "reconfigure", None)
         if reconfigure is None:
@@ -4240,11 +4243,11 @@ def main() -> int:
     try:
         initialize_runtime()
     except ConfigError as exc:
-        # Komunikaty ConfigError nie zawieraja hasel ani tokenu.
-        log(f"Blad konfiguracji: {exc}", to_stderr=True)
+        # ConfigError messages contain no passwords or token.
+        log(f"Configuration error: {exc}", to_stderr=True)
         log(
-            f"Popraw konfiguracje ({CONFIG_FILE}) i uruchom skrypt ponownie. "
-            f"Kod wyjscia {EXIT_CONFIG_ERROR} - systemd nie restartuje wtedy uslugi.",
+            f"Fix the configuration ({CONFIG_FILE}) and run the script again. "
+            f"Exit code {EXIT_CONFIG_ERROR} - systemd does not restart the service in that case.",
             to_stderr=True,
         )
         return EXIT_CONFIG_ERROR
@@ -4252,30 +4255,30 @@ def main() -> int:
     warn_if_systemd_without_daemon_mode()
 
     if TELEGRAM_ENABLED and RUN_MODE != "daemon":
-        # W cron komendy sprawdzamy raz, przed ofertami (w daemon - petla).
+        # In cron we check commands once, before the offers (in daemon - the loop).
         try:
             handle_telegram_updates()
         except Exception as exc:
-            log(f"Blad obslugi komend Telegrama: {exc}", to_stderr=True)
+            log(f"Error handling Telegram commands: {exc}", to_stderr=True)
 
     if RUN_MODE == "daemon":
         return run_daemon()
 
-    # Cron odpala sie wg crontaba, wiec termin backoffu trzeba sprawdzic
-    # tutaj - inaczej kazde odpalenie w trakcie blokady pytaloby IKEA.
+    # Cron fires according to the crontab, so the backoff deadline has to be checked
+    # here - otherwise every run during a block would query IKEA.
     remaining = blocking_backoff_active()
     if remaining is not None:
         log_cron_backoff_skip(remaining)
         return 0
 
-    # /sprawdz z komend wyzej: ten sam cykl (takze poza CHECK_HOURS), plus
-    # podsumowanie na Telegramie.
+    # /sprawdz from the commands above: the same cycle (also outside CHECK_HOURS), plus
+    # a summary on Telegram.
     forced = FORCE_CHECK_REQUESTED.is_set()
     FORCE_CHECK_REQUESTED.clear()
     if not forced and not within_check_hours():
         log(
-            f"Poza oknem sprawdzania CHECK_HOURS ({format_check_hours()}) - pomijam "
-            "sprawdzanie ofert, bez zapytania do IKEA. Okno otworzy sie "
+            f"Outside the CHECK_HOURS window ({format_check_hours()}) - skipping "
+            "the offer check, no request to IKEA. The window opens "
             f"{check_hours_opening_text()}."
         )
         return 0
