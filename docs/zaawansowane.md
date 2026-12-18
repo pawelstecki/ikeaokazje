@@ -131,7 +131,10 @@ STORE_IDS=294,de:324
 
 albo w Telegramie: `/sklepy de` (lista sklepów w Niemczech),
 `/sklepy de berlin` (tylko pasujące do frazy), `/dodajsklep de:324`.
-Wielkość liter i separator nie mają znaczenia (`DE:324`, `de 324`).
+Wielkość liter i separator nie mają znaczenia (`DE:324`, `de 324`),
+a zera wiodące uzupełniają się same (`de:66` to `de:066`, Augsburg).
+Tak samo dodasz polski sklep spoza wbudowanej listy, np. `/dodajsklep 1322`
+(Białystok): skrypt sprawdzi go na liście z ikea.com.
 `/sklepy warszawa` bez kodu kraju szuka w kraju `COUNTRY`.
 
 Wbudowane kraje i języki: `at` (de), `au` (en), `be` (nl), `ca` (en),
@@ -173,12 +176,20 @@ Oferta w EUR musi wtedy kosztować najwyżej 80, a każda inna (np. PLN)
 najwyżej 300. `MIN_DISCOUNT_PERCENT` jest w procentach, więc działa tak
 samo we wszystkich walutach. `/status` pokazuje wszystkie limity.
 
-**Link do rezerwacji** dla polskich sklepów buduje się sam. Dla innych
-krajów skrypt nie zna formatu adresu sklepu na stronie IKEA, więc
+**Link do rezerwacji** buduje się sam, także za granicą. Adres oferty to
+`https://www.ikea.com/<kraj>/<język>/second-hand/buy-from-ikea/#/<sklep>/<numer oferty>`.
+Dla polskich sklepów z wbudowanej listy fragment `<sklep>` jest w kodzie.
+Dla pozostałych (zagraniczne i nowe polskie, np. Białystok) skrypt pyta
+raz drugi endpoint IKEA (`offers/public`), który podaje przy ofertach
+gotowe linki, i zapamiętuje go w `~/.ikea_okazje_store_slugs.json`.
+To jedno dodatkowe zapytanie na sklep, tylko gdy sklep ma oferty i tylko
+wtedy, gdy IKEA w tym cyklu niczego nie zablokowała. Przy sklepie bez
+ofert próba powtarza się najwcześniej po dobie. Do tego czasu
 powiadomienie podaje numer oferty, a e-mail także adres strony
-"second-hand" danego kraju. Link możesz dodać sam: otwórz stronę
-`https://www.ikea.com/<kraj>/<język>/second-hand/buy-from-ikea/`, wybierz
-sklep i skopiuj fragment adresu po `#/` (to "slug" sklepu), potem:
+second-hand kraju.
+
+Gdyby IKEA zmieniła adres, nadpiszesz go ręcznie (fragment adresu po
+`#/` po wybraniu sklepu na stronie second-hand):
 
 ```
 STORE_URL_SLUGS=de:324:nazwa+sklepu
@@ -195,9 +206,9 @@ Belgia, Kanada) domyślny jest pierwszy z listy wyżej. Zmienisz go przez
 `COUNTRY_LANGUAGES=ch:fr,be:fr`. To samo pole dodaje kraj spoza listy,
 np. `COUNTRY_LANGUAGES=xx:en`.
 
-**Do sprawdzenia na żywo.** Obsługa innych krajów jest przetestowana na
-przykładowych odpowiedziach API, bez połączenia z IKEA. Jeśli sklep
-z innego kraju zwraca błąd albo zero ofert mimo ofert na stronie,
+**Sprawdzone na żywo** dla Polski i Niemiec: lista sklepów z ikea.com,
+oferty z `grouped/search` w języku kraju i linki z `offers/public`. Jeśli
+sklep z innego kraju zwraca błąd albo zero ofert mimo ofert na stronie,
 zgłoś issue z wpisem z logu i plikiem `~/.ikea_okazje_last_raw.json`.
 
 ## Aktualizacja z wcześniejszej wersji
@@ -208,8 +219,10 @@ i sprawdź, czy startuje bez błędu. Co się zmieniło:
 - **Sklepy z innych krajów** (`de:324`, `/sklepy de`), `COUNTRY`,
   `COUNTRY_LANGUAGES` i `MAX_PRICE_<WALUTA>` - patrz "Sklepy w innych
   krajach". Dotychczasowa konfiguracja działa bez zmian: numery bez
-  przedrostka nadal oznaczają polskie sklepy. Nowy plik
-  `~/.ikea_okazje_stores.json` powstaje dopiero po `/sklepy <kraj>`.
+  przedrostka nadal oznaczają polskie sklepy. Nowe pliki:
+  `~/.ikea_okazje_stores.json` (po `/sklepy <kraj>`) i
+  `~/.ikea_okazje_store_slugs.json` (linki do rezerwacji sklepów spoza
+  wbudowanej listy).
 
 - **Ostrzejsza walidacja `.env`.** Wartości, które starsza wersja cicho
   ignorowała albo zamieniała na domyślne, kończą start błędem z nazwą pola
@@ -738,6 +751,9 @@ jako nową wiadomość.
 - `~/.ikea_okazje_stores.json` - listy sklepów innych krajów pobrane
   z ikea.com (patrz "Sklepy w innych krajach"). Można go bezpiecznie
   usunąć - zostanie pobrany ponownie przy następnej komendzie sklepów.
+- `~/.ikea_okazje_store_slugs.json` - adresy sklepów do linków
+  rezerwacji poznane z API (patrz "Sklepy w innych krajach"). Można go
+  bezpiecznie usunąć - skrypt pozna je ponownie.
 - `~/.ikea_okazje_last_raw.json` - surowa pierwsza strona odpowiedzi API
   z ostatnio pobranego sklepu, do diagnozy (patrz "Diagnozowanie
   problemów"). Można go bezpiecznie usunąć.
@@ -877,7 +893,9 @@ ponownie albo bez `@nazwy`.
 
 **Brak linku do rezerwacji.** Sklep nie jest w `KNOWN_STORES` - dodaj go
 w `STORE_URL_SLUGS` albo sprawdź `/sklepy` w Telegramie. Dla sklepów
-spoza Polski to normalne - patrz "Sklepy w innych krajach".
+spoza wbudowanej listy link pojawi się po pierwszym cyklu, w którym sklep
+ma oferty - patrz "Sklepy w innych krajach". Wpis `Nie udalo sie poznac
+adresu sklepu` w logu znaczy, że skrypt spróbuje w kolejnym cyklu.
 
 **`Nie udalo sie pobrac listy sklepow IKEA`.** Lista sklepów kraju
 z ikea.com jest niedostępna (blokada, zmiana adresu, kraj bez tej listy).

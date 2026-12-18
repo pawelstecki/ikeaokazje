@@ -116,9 +116,10 @@ Obsługiwane są m.in. Niemcy (`de`), Czechy (`cz`), Słowacja (`sk`),
 Litwa (`lt`), Austria (`at`), Szwecja (`se`) i inne kraje, w których
 IKEA ma stronę `ikea.com/<kraj>/`.
 
+Linki do rezerwacji działają także za granicą, bez dodatkowych ustawień.
+
 Mieszkasz poza Polską? Dodaj `COUNTRY=de` (albo kod swojego kraju), wtedy
-wystarczy sam numer sklepu. Limit ceny w innej walucie, linki do
-rezerwacji i inne szczegóły: [Sklepy w innych krajach](docs/zaawansowane.md#sklepy-w-innych-krajach).
+wystarczy sam numer sklepu. Limit ceny w innej walucie i inne szczegóły: [Sklepy w innych krajach](docs/zaawansowane.md#sklepy-w-innych-krajach).
 
 ## Najczęstsze ustawienia
 
