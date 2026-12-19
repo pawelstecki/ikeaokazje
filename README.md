@@ -88,13 +88,15 @@ and [Windows](docs/advanced.md#windows-task-scheduler-or-wsl).
 ## Telegram commands
 
 ```
-/add <keyword>        - add a keyword
+/add <keyword>        - add a keyword; with its own price limit: /add sofa<=1500
 /remove <keyword>     - remove a keyword
 /number <no>          - add an article number
 /removenumber <no>    - remove an article number
 /stores [country]     - show stores, e.g. /stores or /stores de
 /addstore <ID>        - add a store, e.g. /addstore 1224 or de:324
 /removestore <ID>     - remove a store
+/maxprice <price>     - price limit, e.g. /maxprice 300 or /maxprice EUR 80
+/mindiscount <%>      - minimum discount, e.g. /mindiscount 30
 /status               - what is monitored and when the last check was
 /offers               - matches from the last check
 /check                - check offers now
@@ -141,8 +143,9 @@ All of them are optional. The full list with descriptions is in
 | Setting | What it does |
 |---|---|
 | `SEARCH_ARTICLE_NUMBERS=90557419` | searches by article number |
-| `MAX_PRICE=300` | skips more expensive offers |
-| `MIN_DISCOUNT_PERCENT=30` | skips offers with a smaller discount |
+| `MAX_PRICE=300` | skips more expensive offers (from Telegram: `/maxprice 300`) |
+| `SEARCH_TERMS=kallax,sofa<=1500` | own price limit for one keyword |
+| `MIN_DISCOUNT_PERCENT=30` | skips offers with a smaller discount (from Telegram: `/mindiscount 30`) |
 | `KEYWORDS_EXCLUDE=leg,front` | skips products with these words |
 | `MATCH_WHOLE_WORDS=true` | `hem` then does not match `HEMNES` |
 | `CHECK_HOURS=8-22` | checks only during these hours |

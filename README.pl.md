@@ -86,13 +86,15 @@ i [Windows](docs/zaawansowane.md#windows-harmonogram-zadań-albo-wsl).
 ## Komendy Telegrama
 
 ```
-/dodaj <słowo>        - dodaj słowo kluczowe
+/dodaj <słowo>        - dodaj słowo kluczowe; z własnym limitem ceny: /dodaj sofa<=1500
 /usun <słowo>         - usuń słowo kluczowe
 /numer <nr>           - dodaj numer artykułu
 /usunnumer <nr>       - usuń numer artykułu
 /sklepy [kraj]        - pokaż sklepy, np. /sklepy albo /sklepy de
 /dodajsklep <ID>      - dodaj sklep, np. /dodajsklep 1224 albo de:324
 /usunsklep <ID>       - usuń sklep
+/maxcena <cena>       - limit ceny, np. /maxcena 300 albo /maxcena EUR 80
+/minrabat <%>         - minimalny rabat, np. /minrabat 30
 /status               - co jest monitorowane i kiedy było ostatnie sprawdzenie
 /oferty               - dopasowania z ostatniego sprawdzenia
 /sprawdz              - sprawdź oferty teraz
@@ -138,8 +140,9 @@ i w [Konfiguracji](docs/zaawansowane.md#konfiguracja).
 | Ustawienie | Co robi |
 |---|---|
 | `SEARCH_ARTICLE_NUMBERS=90557419` | szuka po numerze artykułu |
-| `MAX_PRICE=300` | pomija droższe oferty |
-| `MIN_DISCOUNT_PERCENT=30` | pomija oferty z mniejszym rabatem |
+| `MAX_PRICE=300` | pomija droższe oferty (z Telegrama: `/maxcena 300`) |
+| `SEARCH_TERMS=kallax,sofa<=1500` | własny limit ceny dla jednego słowa |
+| `MIN_DISCOUNT_PERCENT=30` | pomija oferty z mniejszym rabatem (z Telegrama: `/minrabat 30`) |
 | `KEYWORDS_EXCLUDE=noga,front` | pomija produkty z tymi słowami |
 | `MATCH_WHOLE_WORDS=true` | `hem` nie pasuje wtedy do `HEMNES` |
 | `CHECK_HOURS=8-22` | sprawdza tylko w tych godzinach |
