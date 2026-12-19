@@ -57,7 +57,7 @@ Pola `.env` (pełny opis i przykłady w `.env.example.pl`):
 
 | Pole | Opis | Domyślnie |
 |---|---|---|
-| `UI_LANGUAGE` | język odpowiedzi bota, powiadomień i błędów konfiguracji: `en` albo `pl`. Logi są zawsze po angielsku. Bez wpisu skrypt działa po angielsku i przypomina o tym w logu | `en` |
+| `UI_LANGUAGE` | język odpowiedzi bota, powiadomień i błędów konfiguracji: `en` albo `pl`. Logi są zawsze po angielsku. Bez wpisu skrypt działa po angielsku i pisze o tym raz w logu (przy pierwszym starcie) | `en` |
 | `SMTP_MODE` | `gmail`, `local587`, `exim` albo `disabled` | `gmail` |
 | `SMTP_USER`, `SMTP_PASS` | login/hasło SMTP - wymagane dla `gmail`/`local587`, nieużywane dla `exim` (brak autentykacji) | - |
 | `EMAIL_TO` | odbiorca - wymagany, gdy e-mail jest włączony. Jeśli nie podasz `EMAIL_TO`, w trybach `gmail`/`local587` skrypt użyje `SMTP_USER`; w trybie `exim` `EMAIL_TO` trzeba podać jawnie | - |

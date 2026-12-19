@@ -1090,6 +1090,7 @@ def load_dynamic_state() -> dict:
             "blocking_backoff": blocking_backoff,
             "health": migrate_health_state(data.get("health")),
             "last_check_started_at": _finite_float_or_none(data.get("last_check_started_at")),
+            "ui_language_hint_shown": data.get("ui_language_hint_shown") is True,
         }
         if (
             not had_store_ids
@@ -1110,9 +1111,27 @@ def load_dynamic_state() -> dict:
         "blocking_backoff": default_blocking_backoff_state_dict(),
         "health": default_health_state(),
         "last_check_started_at": None,
+        "ui_language_hint_shown": False,
     }
     save_dynamic_state(state)
     return state
+
+
+def log_ui_language_hint_once() -> None:
+    """Without UI_LANGUAGE in .env: one log line about the default language,
+    only on the first start (remembered in DYNAMIC_STATE, so cron runs do
+    not repeat it). A write error is only logged - the hint may then repeat."""
+    if (ENV.get("UI_LANGUAGE") or "").strip() or DYNAMIC_STATE.get("ui_language_hint_shown"):
+        return
+    log(
+        f"UI_LANGUAGE is not set in {CONFIG_FILE} - bot replies and notifications "
+        "are in English. Add UI_LANGUAGE=pl for Polish. This message is shown only once."
+    )
+    DYNAMIC_STATE["ui_language_hint_shown"] = True
+    try:
+        save_dynamic_state(DYNAMIC_STATE)
+    except OSError as exc:
+        log(f"Error writing {DYNAMIC_STATE_FILE}: {exception_text(exc)}", to_stderr=True)
 
 
 def get_access_notification_state() -> dict:
@@ -1231,12 +1250,6 @@ def initialize_runtime() -> None:
 
     # First, so that the following configuration errors are in the chosen language.
     UI_LANGUAGE = parse_ui_language(ENV.get("UI_LANGUAGE"))
-    if not (ENV.get("UI_LANGUAGE") or "").strip():
-        log(
-            f"UI_LANGUAGE is not set in {CONFIG_FILE} - bot replies and notifications "
-            "are in English. Add UI_LANGUAGE=pl for Polish (UI_LANGUAGE=en hides this message)."
-        )
-
     # Country before stores: it defines the meaning of a number without a prefix.
     COUNTRY_LANGUAGES = parse_country_languages(ENV.get("COUNTRY_LANGUAGES"))
     COUNTRY = parse_country(ENV.get("COUNTRY"))
@@ -1341,6 +1354,7 @@ def initialize_runtime() -> None:
     validate_telegram_bot_token(TELEGRAM_BOT_TOKEN)
 
     DYNAMIC_STATE = load_dynamic_state()
+    log_ui_language_hint_once()
     SEARCH_TERMS = DYNAMIC_STATE["search_terms"]
     SEARCH_ARTICLE_NUMBERS = DYNAMIC_STATE["search_article_numbers"]
     STORE_IDS = DYNAMIC_STATE["store_ids"]
@@ -3611,7 +3625,9 @@ def handle_telegram_updates(long_poll_seconds: int = 0) -> None:
         try:
             reply = handle_command(cmd, arg)
         except Exception as exc:
-            reply = tr("cmd.error", error=exc)
+            # escape: the reply is HTML - '<' or '&' in the error would make
+            # Telegram reject it (HTTP 400) and the user would get no reply.
+            reply = tr("cmd.error", error=escape_html(exception_text(exc)))
 
         try:
             telegram_send_message(reply, chat_id=chat_id, disable_preview=True)
