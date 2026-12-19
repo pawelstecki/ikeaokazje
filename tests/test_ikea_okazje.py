@@ -462,7 +462,7 @@ class TestMainLifecycle(unittest.TestCase):
         cycle.assert_not_called()
         daemon.assert_not_called()
         messages = " ".join(call.args[0] for call in mock_log.call_args_list)
-        self.assertIn("Blad konfiguracji", messages)
+        self.assertIn("Configuration error", messages)
         self.assertIn("RUN_MODE", messages)
         self.assertTrue(all(call.kwargs.get("to_stderr") for call in mock_log.call_args_list))
 
@@ -526,7 +526,7 @@ class TestCronRespectsPersistedBackoff(unittest.TestCase):
         self.assertIn(
             ik.datetime.fromtimestamp(deadline).strftime("%Y-%m-%d %H:%M:%S"), message
         )
-        self.assertRegex(message, r"jeszcze 1(19\d|200)s")
+        self.assertRegex(message, r"\(1(19\d|200)s left\)")
 
     def test_cron_handles_telegram_commands_before_backoff_skip(self):
         self._set_backoff(1200)
@@ -1145,9 +1145,9 @@ class TestEnvFileParser(unittest.TestCase):
             (("SMTP_PASS", 2), ("TELEGRAM_BOT_TOKEN", 3), ("SMTP_USER", 4)),
         ):
             message = call.args[0]
-            self.assertIn(f"klucz {key}", message)
-            self.assertIn(f"linia {line}", message)
-            self.assertIn("cudzyslowie", message)
+            self.assertIn(f"key {key}", message)
+            self.assertIn(f"line {line}", message)
+            self.assertIn("quotes", message)
             self.assertTrue(call.kwargs.get("to_stderr"))
             for secret in ("tajne1", "tajne2", "tokenA", "tokenB", "login@example.com", "konto"):
                 self.assertNotIn(secret, message)
@@ -1426,7 +1426,7 @@ class TestConfigValidationAtStartup(unittest.TestCase):
             with self.subTest(expected=expected):
                 result = _run_script(_make_isolated_home(env_contents))
                 self.assertEqual(result.returncode, ik.EXIT_CONFIG_ERROR, msg=result.stderr)
-                self.assertIn("Blad konfiguracji", result.stderr)
+                self.assertIn("Configuration error", result.stderr)
                 self.assertIn(expected, result.stderr)
                 self.assertIn("78", result.stderr)
                 self.assertNotIn("Traceback", result.stderr)
@@ -2105,7 +2105,7 @@ class TestHttpSession(unittest.TestCase):
         with mock.patch.object(ik, "CURRENT_HTTP_SESSION", None):
             with self.assertRaises(RuntimeError) as ctx:
                 ik.fetch_page_with_retry("294", 0)
-        self.assertIn("sesji HTTP", str(ctx.exception))
+        self.assertIn("No HTTP session", str(ctx.exception))
 
     def test_fetch_page_blocking_status_is_not_retried(self):
         for status in (403, 429):
@@ -3035,7 +3035,7 @@ class TestCronModeTwoCycleConfirmationAcrossInvocations(unittest.TestCase):
         second = _run_python_code(code, home_dir)
         self.assertEqual(second.returncode, 0, msg=second.stderr)
         self.assertIn("OK", second.stdout)
-        self.assertIn("pomijam sprawdzanie ofert", second.stdout)
+        self.assertIn("skipping the offer check", second.stdout)
 
         with open(dynamic_state_path, "r", encoding="utf-8") as f:
             state_after_second = json.load(f)
@@ -3478,7 +3478,7 @@ class TestDaemonRespectsPersistedBackoff(unittest.TestCase):
 
         mock_cycle.assert_not_called()
         messages = " ".join(str(call.args[0]) for call in mock_log.call_args_list)
-        self.assertIn("restarcie", messages.lower())
+        self.assertIn("after restart", messages.lower())
 
     def test_run_daemon_checks_immediately_when_persisted_deadline_in_past(self):
         # next_allowed_check_at juz dawno minal - run_daemon() powinien
@@ -5172,7 +5172,7 @@ class TestHealthAlert(unittest.TestCase):
         self.assertEqual(health["consecutive_failed_cycles"], 1)
         self.assertIn("KeyError", health["last_error"])
         messages = " ".join(str(call.args[0]) for call in mock_log.call_args_list)
-        self.assertIn("Nieoczekiwany blad", messages)
+        self.assertIn("Unexpected error", messages)
 
     def test_health_update_failure_does_not_break_cycle(self):
         with mock.patch.object(ik, "update_health_state", side_effect=OSError("disk")):
@@ -5600,9 +5600,9 @@ class TestApiSchemaSanityCheck(unittest.TestCase):
             with self.assertRaises(RuntimeError) as ctx:
                 ik.fetch_store_offers("294")
         message = str(ctx.exception)
-        self.assertIn("Nieoczekiwany format odpowiedzi API", message)
-        self.assertIn("sklep 294", message)
-        self.assertIn("strona 0", message)
+        self.assertIn("Unexpected API response format", message)
+        self.assertIn("store 294", message)
+        self.assertIn("page 0", message)
         self.assertIn("'name'", message)
         self.assertIn("'items'", message)
         self.assertIn("'pole7'", message)
@@ -5629,7 +5629,7 @@ class TestApiSchemaSanityCheck(unittest.TestCase):
         with mock.patch.object(ik, "fetch_page_with_retry", side_effect=pages):
             with self.assertRaises(RuntimeError) as ctx:
                 ik.fetch_store_offers("294")
-        self.assertIn("strona 1", str(ctx.exception))
+        self.assertIn("page 1", str(ctx.exception))
 
     def test_raw_dump_written_before_schema_error(self):
         page = _api_page([{"name": "x"}], last=True)
@@ -5645,7 +5645,7 @@ class TestApiSchemaSanityCheck(unittest.TestCase):
              mock.patch.object(ik.time, "sleep"):
             content, store_errors = ik.fetch_all_offers()
         self.assertEqual(content, [])
-        self.assertIn("Nieoczekiwany format", str(store_errors["294"]))
+        self.assertIn("Unexpected API response format", str(store_errors["294"]))
 
     def _full_page(self, **kwargs):
         return _api_page([_api_product(f"u{i}") for i in range(int(ik.PAGE_SIZE))], **kwargs)
@@ -5659,7 +5659,7 @@ class TestApiSchemaSanityCheck(unittest.TestCase):
         self.assertEqual(len(content), 2 * int(ik.PAGE_SIZE))
         mock_log.assert_called_once()
         self.assertIn("MAX_PAGES", mock_log.call_args.args[0])
-        self.assertIn("sklep 294", mock_log.call_args.args[0])
+        self.assertIn("store 294", mock_log.call_args.args[0])
         self.assertTrue(mock_log.call_args.kwargs.get("to_stderr"))
 
     def test_warning_when_max_pages_reached_without_total_pages(self):
@@ -5766,7 +5766,7 @@ class TestTelegramCommandParsing(unittest.TestCase):
         save_offset.assert_called_once_with(102)
         warning = self.log.call_args.args[0]
         self.assertIn("getMe", warning)
-        self.assertIn("pomijam", warning)
+        self.assertIn("skipping", warning)
         self.assertTrue(self.log.call_args.kwargs.get("to_stderr"))
 
     def test_get_me_without_username_skips_suffixed_command(self):
@@ -5778,7 +5778,7 @@ class TestTelegramCommandParsing(unittest.TestCase):
 
     def test_failed_get_me_is_not_cached(self):
         get_me = mock.Mock(side_effect=[
-            ik.TelegramApiError("Telegram API (getMe) zwrocilo HTTP 502"),
+            ik.TelegramApiError("Telegram API (getMe) returned HTTP 502"),
             {"username": "MojBot"},
         ])
         handle_command, _, _ = self._handle(
@@ -5937,7 +5937,7 @@ class TestTelegramApiErrors(unittest.TestCase):
         with self.assertRaises(RuntimeError) as ctx:
             ik.telegram_send_message("x")
         message = str(ctx.exception)
-        self.assertIn("Blad polaczenia z Telegram API", message)
+        self.assertIn("Telegram API (sendMessage) connection error", message)
         self.assertIn("Name or service not known", message)
         self._assert_no_secret(message)
 
@@ -5982,7 +5982,7 @@ class TestTelegramApiErrors(unittest.TestCase):
         self.wait.assert_not_called()
         message = str(ctx.exception)
         self.assertIn("HTTP 429", message)
-        self.assertIn("czekac 600s", message)
+        self.assertIn("wait 600s", message)
         self.assertEqual(ctx.exception.status_code, 429)
         self.assertEqual(ctx.exception.retry_after, 600.0)
         self._assert_no_secret(message)
@@ -6025,7 +6025,7 @@ class TestTelegramApiErrors(unittest.TestCase):
         with self.assertRaises(ik.TelegramApiError) as ctx:
             ik.telegram_send_message("x")
         message = str(ctx.exception)
-        self.assertIn("Blad wywolania Telegram API (sendMessage)", message)
+        self.assertIn("Telegram API (sendMessage) call error", message)
         self.assertIn("[ukryte]", message)
         self._assert_no_secret(message)
         self.assertIsNone(ctx.exception.__cause__)
@@ -6081,7 +6081,7 @@ class TestTelegramApiErrors(unittest.TestCase):
         message = str(ctx.exception)
         self.assertIn("HTTP 409", message)
         self.assertIn("Conflict", message)
-        self.assertIn("druga instancja", message)
+        self.assertIn("second instance", message)
         self.assertIn("webhook", message)
         self._assert_no_secret(message)
 
@@ -6154,12 +6154,12 @@ class TestTelegramSeriesPacing(unittest.TestCase):
 
         def fail_second(send_number):
             if send_number == 2:
-                raise RuntimeError("Telegram API (sendMessage) zwrocilo HTTP 400: Bad Request")
+                raise RuntimeError("Telegram API (sendMessage) returned HTTP 400: Bad Request")
 
         with self.assertRaises(RuntimeError) as ctx:
             self._run(offers, send_side_effect=fail_second)
         message = str(ctx.exception)
-        self.assertIn(f"wyslano 1/{count}", message)
+        self.assertIn(f"sent 1/{count}", message)
         self.assertIn("#2", message)
         self.assertIn("HTTP 400", message)
 
@@ -6526,7 +6526,7 @@ class TestDaemonLongPolling(unittest.TestCase):
             self.polls.append(long_poll_seconds)
             if len(self.polls) == 2:
                 ik.SHUTDOWN_EVENT.set()
-            raise RuntimeError("Telegram API (getUpdates) zwrocilo HTTP 409: Conflict")
+            raise RuntimeError("Telegram API (getUpdates) returned HTTP 409: Conflict")
 
         messages = self._run(failing_poll)
         self.assertEqual(self.waits, [15])
@@ -6569,7 +6569,7 @@ class TestDaemonLongPolling(unittest.TestCase):
         self.assertLessEqual(self.polls[0], 6)
         self.assertEqual(self.cycles, [])
         self.assertEqual(self.waits, [])
-        self.assertIn("Zatrzymywanie", messages)
+        self.assertIn("Stopping", messages)
 
 
 class TestBackoffStateFromDictHardening(unittest.TestCase):
@@ -7378,7 +7378,7 @@ class TestForcedCheckDaemon(_ForcedCheckStateTestCase):
         stderr_messages = [
             call.args[0] for call in mock_log.call_args_list if call.kwargs.get("to_stderr")
         ]
-        self.assertTrue(any("wyniku /sprawdz" in m and "HTTP 500" in m for m in stderr_messages))
+        self.assertTrue(any("/sprawdz result" in m and "HTTP 500" in m for m in stderr_messages))
 
 
 class TestForcedCheckCron(_ForcedCheckStateTestCase):
@@ -7603,7 +7603,7 @@ class TestCheckHoursCron(unittest.TestCase):
         result, calls, messages = self._main(within=False, telegram=lambda: None)
         self.assertEqual(result, 0)
         self.assertEqual(calls, ["telegram"])
-        skip_logs = [m for m in messages if "Poza oknem" in m]
+        skip_logs = [m for m in messages if "Outside the CHECK_HOURS window" in m]
         self.assertEqual(len(skip_logs), 1)
         self.assertIn("8:00-22:00", skip_logs[0])
         self.assertIn(ik.format_local_timestamp(time.time() + 3600)[:13], skip_logs[0])
@@ -7625,7 +7625,7 @@ class TestCheckHoursCron(unittest.TestCase):
             within=False, telegram=ik.FORCE_CHECK_REQUESTED.set
         )
         self.assertEqual(calls, ["telegram", "cycle", "summary"])
-        self.assertFalse(any("Poza oknem" in m for m in messages))
+        self.assertFalse(any("Outside the CHECK_HOURS window" in m for m in messages))
 
     def test_backoff_skip_still_applies(self):
         ik.set_blocking_backoff_state(ik.BackoffState(
@@ -7698,7 +7698,7 @@ class TestCheckHoursDaemon(_ForcedCheckStateTestCase):
              mock.patch.object(ik, "log") as mock_log:
             self.assertEqual(ik.run_daemon(), 0)
         messages = [str(call.args[0]) for call in mock_log.call_args_list]
-        return [m for m in messages if "Poza oknem" in m]
+        return [m for m in messages if "Outside the CHECK_HOURS window" in m]
 
     def test_due_check_waits_for_window_with_full_long_polls(self):
         closed_logs = self._run()
@@ -7738,7 +7738,7 @@ class TestCheckHoursDaemon(_ForcedCheckStateTestCase):
              mock.patch.object(ik, "run_ikea_check_cycle", side_effect=self._cycle), \
              mock.patch.object(ik, "log") as mock_log:
             ik.run_daemon()
-        self.assertIn("okno CHECK_HOURS: 8:00-22:00", mock_log.call_args_list[0].args[0])
+        self.assertIn("CHECK_HOURS window: 8:00-22:00", mock_log.call_args_list[0].args[0])
 
 
 class TestCheckHoursStatus(unittest.TestCase):
@@ -8348,7 +8348,7 @@ class TestStoreCatalog(_CountryTestCase):
         with mock.patch.object(ik, "new_http_session", return_value=self._session(payload=[])):
             stores, error = ik.get_store_catalog("de")
         self.assertIsNone(stores)
-        self.assertIn("pusta", error)
+        self.assertIn("is empty", error)
 
 
 class _StoreCommandsCase(_CountryTestCase):
