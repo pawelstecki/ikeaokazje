@@ -52,6 +52,7 @@ Pola `.env` (pełny opis i przykłady w `.env.example`):
 
 | Pole | Opis | Domyślnie |
 |---|---|---|
+| `UI_LANGUAGE` | język odpowiedzi bota, powiadomień i błędów konfiguracji: `en` albo `pl`. Logi są zawsze po angielsku. Bez wpisu skrypt działa po angielsku i przypomina o tym w logu | `en` |
 | `SMTP_MODE` | `gmail`, `local587`, `exim` albo `disabled` | `gmail` |
 | `SMTP_USER`, `SMTP_PASS` | login/hasło SMTP - wymagane dla `gmail`/`local587`, nieużywane dla `exim` (brak autentykacji) | - |
 | `EMAIL_TO` | odbiorca - wymagany, gdy e-mail jest włączony. Jeśli nie podasz `EMAIL_TO`, w trybach `gmail`/`local587` skrypt użyje `SMTP_USER`; w trybie `exim` `EMAIL_TO` trzeba podać jawnie | - |
@@ -276,6 +277,11 @@ zgłoś issue z wpisem z logu i plikiem `~/.ikea_okazje_last_raw.json`.
 Po `git pull` uruchom skrypt raz ręcznie (patrz "Ręczne uruchomienie")
 i sprawdź, czy startuje bez błędu. Co się zmieniło:
 
+- **Język bota i powiadomień (`UI_LANGUAGE`).** Domyślnie skrypt działa
+  teraz po angielsku. Żeby zostać przy polskim, dopisz do
+  `~/.config/ikea-okazje.env` linię `UI_LANGUAGE=pl`. Polskie teksty mają
+  teraz polskie znaki. Logi (`journalctl`, cron) są zawsze po angielsku.
+  Komendy działają po polsku i po angielsku (`/dodaj` i `/add` itd.).
 - **Sklepy z innych krajów** (`de:324`, `/sklepy de`), `COUNTRY`,
   `COUNTRY_LANGUAGES` i `MAX_PRICE_<WALUTA>` - patrz "Sklepy w innych
   krajach". Dotychczasowa konfiguracja działa bez zmian: numery bez
@@ -724,18 +730,22 @@ Wiadomości e-mail używają analogicznego grupowania.
 ### Komendy Telegrama
 
 ```
-/dodaj <słowo>       - dodaj słowo kluczowe
-/usun <słowo>        - usuń słowo kluczowe
-/numer <nr>          - dodaj numer artykułu (kropki/spacje są ignorowane)
-/usunnumer <nr>      - usuń numer artykułu
-/sklepy [kraj] [miasto] - pokaż aktywne i dostępne sklepy (np. /sklepy de)
-/dodajsklep <ID>     - dodaj sklep do monitoringu (z innego kraju: de:324)
-/usunsklep <ID>      - usuń sklep z monitoringu
-/status              - sklepy/słowa/numery/filtry i stan sprawdzania
-/oferty              - dopasowania z ostatniego sprawdzenia
-/sprawdz             - sprawdź oferty teraz (najczęściej co 5 min)
-/pomoc               - lista komend
+/dodaj <słowo>           /add           - dodaj słowo kluczowe
+/usun <słowo>            /remove        - usuń słowo kluczowe
+/numer <nr>              /number        - dodaj numer artykułu (kropki/spacje są ignorowane)
+/usunnumer <nr>          /removenumber  - usuń numer artykułu
+/sklepy [kraj] [miasto]  /stores        - pokaż aktywne i dostępne sklepy (np. /sklepy de)
+/dodajsklep <ID>         /addstore      - dodaj sklep do monitoringu (z innego kraju: de:324)
+/usunsklep <ID>          /removestore   - usuń sklep z monitoringu
+/status                  /status        - sklepy/słowa/numery/filtry i stan sprawdzania
+/oferty                  /offers        - dopasowania z ostatniego sprawdzenia
+/sprawdz                 /check         - sprawdź oferty teraz (najczęściej co 5 min)
+/pomoc                   /help          - lista komend
 ```
+
+Polska i angielska nazwa komendy działają tak samo, niezależnie od
+`UI_LANGUAGE`. Od `UI_LANGUAGE` zależy język odpowiedzi i to, które
+nazwy pokazuje `/pomoc`.
 
 `/status` poza sklepami, słowami i filtrami pokazuje czas ostatniego
 udanego sprawdzenia, liczbę dopasowań z ostatniego sprawdzenia, aktywny
