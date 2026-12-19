@@ -8936,3 +8936,252 @@ class TestUiLanguageAtStartup(unittest.TestCase):
         self.assertNotEqual(english.returncode, 0)
         self.assertIn("Invalid RUN_MODE", english.stderr)
         self.assertIn("Nieprawidłowe RUN_MODE", polish.stderr)
+
+
+# ---------------- LIMIT CENY DLA SLOWA KLUCZOWEGO (sofa<=1500) ----------------
+
+def _product(title, price, currency="PLN", article="11111111", original=None):
+    return {
+        "title": title, "description": "", "originalPrice": original,
+        "articleNumbers": [article], "currency": currency, "storeId": "294",
+        "offers": [{"offerUuid": f"u-{title}-{price}", "offerNumber": "1", "price": price}],
+    }
+
+
+class TestSearchTermParsing(unittest.TestCase):
+    def test_parse_search_term(self):
+        cases = {
+            "kallax": ("kallax", None, None),
+            "sofa<=1500": ("sofa", 1500, None),
+            " sofa <= 80 eur ": ("sofa", 80, "EUR"),
+            "lampa<=49,90": ("lampa", 49.9, None),
+            "szafka nocna<=99.5PLN": ("szafka nocna", 99.5, "PLN"),
+        }
+        for raw, expected in cases.items():
+            with self.subTest(raw=raw):
+                self.assertEqual(ik.parse_search_term(raw), expected)
+        for bad in ("", "<=100", "sofa<=", "sofa<=abc", "sofa<=-5", "sofa<=10 EURO"):
+            with self.subTest(bad=bad):
+                self.assertIsNone(ik.parse_search_term(bad))
+
+    def test_format_and_text(self):
+        self.assertEqual(ik.format_search_term("sofa", 80, "EUR"), "sofa<=80 EUR")
+        self.assertEqual(ik.format_search_term("sofa"), "sofa")
+        self.assertEqual(ik.search_term_text("sofa<=80 EUR"), "sofa")
+
+    def test_env_setting_canonical_and_invalid(self):
+        self.assertEqual(
+            ik.parse_search_terms_setting("kallax, sofa <= 1500, lampa<=20eur"),
+            ["kallax", "sofa<=1500", "lampa<=20 EUR"],
+        )
+        with self.assertRaises(ik.ConfigError) as ctx:
+            ik.parse_search_terms_setting("sofa<=dużo")
+        self.assertIn("SEARCH_TERMS", str(ctx.exception))
+
+
+class TestSearchTermPriceLimit(unittest.TestCase):
+    def _run(self, terms, products, max_price=None, by_currency=None, articles=()):
+        with mock.patch.object(ik, "SEARCH_TERMS", list(terms)), \
+             mock.patch.object(ik, "SEARCH_ARTICLE_NUMBERS", list(articles)), \
+             mock.patch.object(ik, "NORMALIZED_EXCLUDE", []), \
+             mock.patch.object(ik, "MATCH_WHOLE_WORDS", False), \
+             mock.patch.object(ik, "MIN_DISCOUNT_PERCENT", None), \
+             mock.patch.object(ik, "MAX_PRICE", max_price), \
+             mock.patch.object(ik, "MAX_PRICE_BY_CURRENCY", by_currency or {}):
+            ik.refresh_normalized_terms()
+            try:
+                return sorted((o["title"], o["price"]) for o in ik.flatten_matching_offers(products))
+            finally:
+                ik.refresh_normalized_terms()
+
+    def test_term_limit_replaces_general_limit(self):
+        products = [_product("SOFA", 1400), _product("SOFA", 1600), _product("KALLAX", 250),
+                    _product("KALLAX", 350)]
+        self.assertEqual(
+            self._run(["sofa<=1500", "kallax"], products, max_price=300),
+            [("KALLAX", 250), ("SOFA", 1400)],
+        )
+
+    def test_term_limit_without_general_limit(self):
+        products = [_product("SOFA", 1400), _product("SOFA", 1600), _product("KALLAX", 9999)]
+        self.assertEqual(
+            self._run(["sofa<=1500", "kallax"], products),
+            [("KALLAX", 9999), ("SOFA", 1400)],
+        )
+
+    def test_term_limit_with_currency_applies_only_to_that_currency(self):
+        products = [_product("SOFA", 70, "EUR"), _product("SOFA", 90, "EUR"),
+                    _product("SOFA", 250, "PLN"), _product("SOFA", 350, "PLN")]
+        self.assertEqual(
+            self._run(["sofa<=80 EUR"], products, max_price=300),
+            [("SOFA", 70), ("SOFA", 250)],
+        )
+
+    def test_most_permissive_of_several_matches(self):
+        products = [_product("SOFA KIVIK", 1200)]
+        self.assertEqual(self._run(["sofa<=1500", "kivik<=500"], products), [("SOFA KIVIK", 1200)])
+        # Slowo bez limitu = ogolny limit (tu brak) - wygrywa.
+        self.assertEqual(self._run(["sofa<=500", "kivik"], products), [("SOFA KIVIK", 1200)])
+        self.assertEqual(self._run(["sofa<=500", "kivik<=600"], products), [])
+
+    def test_article_number_uses_general_limit(self):
+        products = [_product("STOL", 400, article="90557419")]
+        self.assertEqual(self._run(["stol<=100"], products, max_price=500, articles=["90557419"]),
+                         [("STOL", 400)])
+        self.assertEqual(self._run(["stol<=100"], products, max_price=300, articles=["90557419"]),
+                         [])
+
+
+class _FilterCommandsCase(unittest.TestCase):
+    def setUp(self):
+        self.state = {"search_terms": ["stall"], "filter_overrides": {}}
+        patches = [
+            mock.patch.object(ik, "DYNAMIC_STATE", self.state),
+            mock.patch.object(ik, "SEARCH_TERMS", self.state["search_terms"]),
+            mock.patch.object(ik, "ENV_MAX_PRICE", 300),
+            mock.patch.object(ik, "ENV_MAX_PRICE_BY_CURRENCY", {"EUR": 80}),
+            mock.patch.object(ik, "ENV_MIN_DISCOUNT_PERCENT", 20),
+            mock.patch.object(ik, "MAX_PRICE", 300),
+            mock.patch.object(ik, "MAX_PRICE_BY_CURRENCY", {"EUR": 80}),
+            mock.patch.object(ik, "MIN_DISCOUNT_PERCENT", 20),
+            mock.patch.object(ik, "UI_LANGUAGE", "pl"),
+        ]
+        for patcher in patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        saver = mock.patch.object(ik, "save_dynamic_state")
+        self.save = saver.start()
+        self.addCleanup(saver.stop)
+        self.addCleanup(ik.refresh_normalized_terms)
+
+
+class TestMaxPriceCommand(_FilterCommandsCase):
+    def test_show_without_argument(self):
+        reply = ik.handle_command("/maxcena", "")
+        self.assertIn("Maks. cena (pozostałe waluty): 300", reply)
+        self.assertIn("Maks. cena EUR: 80", reply)
+        self.assertIn("Użycie: /maxcena", reply)
+        self.save.assert_not_called()
+
+    def test_set_general_and_currency(self):
+        reply = ik.handle_command("/maxprice", "250")
+        self.assertIn("ustawiona na 250", reply)
+        self.assertEqual(ik.MAX_PRICE, 250)
+        ik.handle_command("/maxcena", "eur 99,5")
+        self.assertEqual(ik.MAX_PRICE_BY_CURRENCY, {"EUR": 99.5})
+        ik.handle_command("/maxcena", "2000 CZK")
+        self.assertEqual(ik.MAX_PRICE_BY_CURRENCY, {"EUR": 99.5, "CZK": 2000})
+        self.assertEqual(
+            self.state["filter_overrides"],
+            {"max_price": 250, "max_price_by_currency": {"EUR": 99.5, "CZK": 2000}},
+        )
+        self.assertEqual(self.save.call_count, 3)
+
+    def test_off_and_reset(self):
+        ik.handle_command("/maxcena", "wyłącz")
+        self.assertIsNone(ik.MAX_PRICE)
+        ik.handle_command("/maxcena", "EUR off")
+        self.assertEqual(ik.MAX_PRICE_BY_CURRENCY, {})
+        self.assertIn("Usunięto osobny limit EUR", ik.handle_command("/maxcena", "EUR off"))
+        ik.handle_command("/maxcena", "EUR reset")
+        self.assertEqual(ik.MAX_PRICE_BY_CURRENCY, {"EUR": 80})
+        self.assertIsNone(ik.MAX_PRICE)
+        reply = ik.handle_command("/maxcena", "reset")
+        self.assertIn("przywrócone z pliku ustawień", reply)
+        self.assertEqual((ik.MAX_PRICE, ik.MAX_PRICE_BY_CURRENCY), (300, {"EUR": 80}))
+        self.assertEqual(self.state["filter_overrides"], {})
+
+    def test_invalid(self):
+        for bad in ("dużo", "-5", "EURO 5", "1 2 3", "<b>"):
+            with self.subTest(bad=bad):
+                reply = ik.handle_command("/maxcena", bad)
+                self.assertIn("nieprawidłowy limit ceny", reply)
+                self.assertNotIn("<b>", reply)
+        self.save.assert_not_called()
+        self.assertEqual(ik.MAX_PRICE, 300)
+
+    def test_status_mentions_overrides(self):
+        self.assertNotIn("zmienione z Telegrama", ik.format_status_message())
+        ik.handle_command("/maxcena", "100")
+        status = ik.format_status_message()
+        self.assertIn("Maks. cena (pozostałe waluty): 100", status)
+        self.assertIn("zmienione z Telegrama", status)
+
+
+class TestMinDiscountCommand(_FilterCommandsCase):
+    def test_set_off_reset(self):
+        self.assertIn("Min. rabat: 20%", ik.handle_command("/minrabat", ""))
+        self.assertIn("ustawiony na 35%", ik.handle_command("/mindiscount", "35%"))
+        self.assertEqual(ik.MIN_DISCOUNT_PERCENT, 35)
+        ik.handle_command("/minrabat", "off")
+        self.assertIsNone(ik.MIN_DISCOUNT_PERCENT)
+        ik.handle_command("/minrabat", "reset")
+        self.assertEqual(ik.MIN_DISCOUNT_PERCENT, 20)
+        self.assertEqual(self.state["filter_overrides"], {})
+
+    def test_invalid(self):
+        for bad in ("101", "abc", "-1"):
+            with self.subTest(bad=bad):
+                self.assertIn("nieprawidłowy rabat", ik.handle_command("/minrabat", bad))
+        self.save.assert_not_called()
+
+    def test_english_replies(self):
+        with mock.patch.object(ik, "UI_LANGUAGE", "en"):
+            self.assertEqual(ik.handle_command("/mindiscount", "30"), "Min. discount set to 30%.")
+            self.assertIn("Usage: /maxprice", ik.handle_command("/maxprice", ""))
+
+
+class TestAddTermWithLimit(_FilterCommandsCase):
+    def test_add_update_and_remove(self):
+        reply = ik.handle_command("/dodaj", "Sofa <= 1500")
+        self.assertIn("Dodano 'Sofa&lt;=1500'", reply)
+        self.assertEqual(ik.SEARCH_TERMS, ["stall", "Sofa<=1500"])
+        self.assertIn("już jest", ik.handle_command("/dodaj", "sofa<=1500"))
+        self.assertEqual(ik.SEARCH_TERMS, ["stall", "Sofa<=1500"])
+        reply = ik.handle_command("/dodaj", "sofa<=80 eur")
+        self.assertIn("Zmieniono 'sofa&lt;=80 EUR'", reply)
+        self.assertEqual(ik.SEARCH_TERMS, ["stall", "sofa<=80 EUR"])
+        self.assertEqual(ik.SEARCH_TERM_LIMITS, [(None, None), (80, "EUR")])
+        ik.handle_command("/dodaj", "stall<=50")
+        self.assertEqual(ik.SEARCH_TERMS, ["stall<=50", "sofa<=80 EUR"])
+        ik.handle_command("/usun", "SOFA")
+        self.assertEqual(ik.SEARCH_TERMS, ["stall<=50"])
+        ik.handle_command("/usun", "stall<=999")
+        self.assertEqual(ik.SEARCH_TERMS, [])
+
+    def test_invalid_limit(self):
+        reply = ik.handle_command("/dodaj", "sofa<=tanio")
+        self.assertIn("nieprawidłowy limit ceny", reply)
+        self.assertEqual(ik.SEARCH_TERMS, ["stall"])
+
+
+class TestFilterOverridesState(unittest.TestCase):
+    def test_sanitize(self):
+        self.assertEqual(
+            ik.sanitize_filter_overrides({
+                "max_price": None, "min_discount_percent": "30",
+                "max_price_by_currency": {"eur": 80, "EURO": 1, "CZK": -1, "PLN": None},
+            }),
+            {"max_price": None, "max_price_by_currency": {"EUR": 80, "PLN": None}},
+        )
+        self.assertEqual(ik.sanitize_filter_overrides("x"), {})
+
+    def test_overrides_survive_restart_and_env_change(self):
+        base = "SMTP_MODE=exim\nEMAIL_TO=test@example.com\nMAX_PRICE=300\nMIN_DISCOUNT_PERCENT=20\n"
+        home_dir = _make_isolated_home(base)
+        first = _run_python_code(
+            "import ikea_okazje as ik\nik.initialize_runtime()\n"
+            "ik.handle_command('/maxprice', 'EUR 70')\nik.handle_command('/mindiscount', 'off')\n",
+            home_dir,
+        )
+        self.assertEqual(first.returncode, 0, msg=first.stderr)
+        # Zmiana .env nie kasuje nadpisan z Telegrama, ale MAX_PRICE bez nadpisania idzie z .env.
+        with open(os.path.join(home_dir, ".config", "ikea-okazje.env"), "a", encoding="utf-8") as f:
+            f.write("MAX_PRICE=400\n")
+        second = _run_python_code(
+            "import ikea_okazje as ik\nik.initialize_runtime()\n"
+            "print(ik.MAX_PRICE, ik.MAX_PRICE_BY_CURRENCY, ik.MIN_DISCOUNT_PERCENT)\n",
+            home_dir,
+        )
+        self.assertEqual(second.returncode, 0, msg=second.stderr)
+        self.assertIn("400 {'EUR': 70} None", second.stdout)

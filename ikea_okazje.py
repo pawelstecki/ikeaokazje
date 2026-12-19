@@ -3769,7 +3769,8 @@ def handle_command(cmd: str, arg: str) -> str:
         ]
         if existing:
             old_entry = SEARCH_TERMS[existing[0]]
-            if parse_search_term(old_entry) == parsed:
+            old_parsed = parse_search_term(old_entry) or (old_entry, None, None)
+            if old_parsed[1:] == parsed[1:]:
                 return tr("cmd.add.already_listed", term=safe_entry)
             # Same keyword with another (or no) price limit: replace the entry.
             SEARCH_TERMS[existing[0]] = entry
