@@ -1,3 +1,4 @@
+# Polski przyklad ustawien (wersja angielska: .env.example).
 # Skopiuj ten plik do ~/.config/ikea-okazje.env i wypelnij, potem:
 #   chmod 600 ~/.config/ikea-okazje.env
 # Na Windowsie (bez WSL): %USERPROFILE%\.config\ikea-okazje.env, bez chmod
@@ -5,7 +6,7 @@
 #
 # NA START wystarczy czesc "PODSTAWY": kanal powiadomien (Telegram albo
 # e-mail), sklepy i szukane slowa. Czesc "ZAAWANSOWANE" nizej mozesz
-# pominac - wszystko ma tam rozsadne wartosci domyslne. Opis: README.md
+# pominac - wszystko ma tam rozsadne wartosci domyslne. Opis: README.pl.md
 # i docs/zaawansowane.md.
 #
 # To jest jedyne miejsce, w ktorym powinienes zmieniac swoje ustawienia.
@@ -31,7 +32,7 @@ UI_LANGUAGE='pl'
 #
 
 # --- Powiadomienia: e-mail i/albo Telegram - potrzebujesz PRZYNAJMNIEJ
-#     JEDNEGO w pelni skonfigurowanego kanalu, patrz README ---
+#     JEDNEGO w pelni skonfigurowanego kanalu, patrz README.pl.md ---
 #
 # "gmail" (domyslnie), "local587", "exim" albo "disabled" - patrz docs/zaawansowane.md.
 # Inna wartosc (literowka, np. "smtp") powoduje czytelny blad przy
@@ -56,7 +57,7 @@ EMAIL_TO='twoj_email@gmail.com'
 # Dotyczy STARTTLS w trybach gmail/local587 (exim laczy sie bez TLS):
 # VERIFY_TLS='true'
 
-# --- Telegram (opcjonalny drugi kanal + komendy) - instrukcja w README.
+# --- Telegram (opcjonalny drugi kanal + komendy) - instrukcja w README.pl.md.
 #     Jesli chcesz uzywac TYLKO Telegrama (bez e-maila), ustaw
 #     SMTP_MODE='disabled' powyzej i wypelnij OBA pola nizej - pola SMTP
 #     powyzej (SMTP_USER/SMTP_PASS/EMAIL_TO/SMTP_HOST) staja sie wtedy

@@ -1,9 +1,9 @@
-# Jedyna zewnetrzna zaleznosc tego projektu (wszystko inne w
-# ikea_okazje.py to standardowa biblioteka Pythona).
+# The only external dependency of this project (everything else in
+# ikea_okazje.py is the Python standard library).
 #
-# curl_cffi >= 0.7.0 - od tej wersji dziala alias impersonate="chrome"
-# (najnowszy profil Chrome w danej wersji biblioteki, razem ze zgodnymi
-# User-Agent/sec-ch-ua) oraz requests.Session(impersonate=..., headers=...)
-# uzywane w ikea_okazje.py. Nie zmieniaj tej granicy "na wszelki wypadek" -
-# patrz docs/zaawansowane.md. Sprawdzone na 0.7.0 i 0.17.0 (ta wersja wymaga Pythona >= 3.10).
+# curl_cffi >= 0.7.0 - since this version the impersonate="chrome" alias works
+# (the newest Chrome profile in the given library version, with matching
+# User-Agent/sec-ch-ua), as does requests.Session(impersonate=..., headers=...)
+# used in ikea_okazje.py. Do not raise this bound "just in case" -
+# see docs/advanced.md. Tested on 0.7.0 and 0.17.0 (that version requires Python >= 3.10).
 curl_cffi>=0.7.0

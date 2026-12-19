@@ -1,5 +1,7 @@
 # ikeaokazje
 
+[English](README.md) | **Polski**
+
 Skrypt sprawdza dział "Okazje na okrągło" (second-hand) w wybranych
 sklepach IKEA i wysyła powiadomienie e-mailem albo na Telegramie, gdy
 pojawi się produkt, którego szukasz. Działa ze sklepami w Polsce i w
@@ -24,11 +26,12 @@ cd ikeaokazje
 python3 -m pip install -r requirements.txt
 ```
 
-**2. Utwórz plik ustawień:**
+**2. Utwórz plik ustawień** z polskiego przykładu `.env.example.pl`
+(wersja angielska to `.env.example`):
 
 ```
 mkdir -p ~/.config
-cp .env.example ~/.config/ikea-okazje.env
+cp .env.example.pl ~/.config/ikea-okazje.env
 chmod 600 ~/.config/ikea-okazje.env
 nano ~/.config/ikea-okazje.env
 ```
@@ -45,10 +48,10 @@ SEARCH_TERMS=kallax,billy
 ```
 
 - `STORE_IDS` to numery sklepów, np. `294` (Wrocław). Lista polskich
-  sklepów jest w `.env.example` i pod komendą `/sklepy`.
+  sklepów jest w `.env.example.pl` i pod komendą `/sklepy`.
 - `SEARCH_TERMS` to słowa z nazwy albo opisu produktu, po przecinku.
 - Zamiast Telegrama możesz użyć e-maila (np. Gmaila) - instrukcja jest
-  w komentarzach w `.env.example`.
+  w komentarzach w `.env.example.pl`.
 
 **4. Uruchom raz ręcznie:**
 
@@ -63,7 +66,7 @@ powiadomień. Kolejne powiadomią tylko o nowych ofertach.
 ścieżki na swoje):
 
 ```
-*/30 * * * * /usr/bin/flock -n /home/TWOJ_UZYTKOWNIK/.ikea_okazje.lock /usr/bin/python3 /home/TWOJ_UZYTKOWNIK/ikeaokazje/ikea_okazje.py >> /home/TWOJ_UZYTKOWNIK/ikea_okazje.log 2>&1
+*/30 * * * * /usr/bin/flock -n /home/YOUR_USER/.ikea_okazje.lock /usr/bin/python3 /home/YOUR_USER/ikeaokazje/ikea_okazje.py >> /home/YOUR_USER/ikea_okazje.log 2>&1
 ```
 
 Gotowe. Wolisz usługę systemd, w której bot odpowiada od razu, albo masz
@@ -97,7 +100,7 @@ i [Windows](docs/zaawansowane.md#windows-harmonogram-zadań-albo-wsl).
 ```
 
 Bot odpowiada po polsku, gdy w pliku ustawień jest `UI_LANGUAGE=pl`
-(tak jest w `.env.example`). Bez tego wpisu odpowiada po angielsku.
+(tak jest w `.env.example.pl`). Bez tego wpisu odpowiada po angielsku.
 Każda komenda ma też angielską nazwę, np. `/add`, `/stores`, `/check`
 ([pełna lista](docs/zaawansowane.md#komendy-telegrama)).
 
@@ -129,7 +132,7 @@ wystarczy sam numer sklepu. Limit ceny w innej walucie i inne szczegóły: [Skle
 
 ## Najczęstsze ustawienia
 
-Wszystkie są opcjonalne. Pełna lista z opisem jest w `.env.example`
+Wszystkie są opcjonalne. Pełna lista z opisem jest w `.env.example.pl`
 i w [Konfiguracji](docs/zaawansowane.md#konfiguracja).
 
 | Ustawienie | Co robi |
@@ -143,7 +146,8 @@ i w [Konfiguracji](docs/zaawansowane.md#konfiguracja).
 
 ## Coś nie działa?
 
-- Skrypt kończy się komunikatem `Blad konfiguracji` - komunikat podaje
+- Skrypt kończy się wpisem w logu `Configuration error: ...` (logi są
+  po angielsku, opis błędu - w języku `UI_LANGUAGE`) - komunikat podaje
   pole albo numer linii w pliku ustawień, które trzeba poprawić.
 - Bot nie odpowiada - sprawdź, czy piszesz z czatu `TELEGRAM_CHAT_ID`.
   Przy cronie komenda zadziała przy następnym uruchomieniu skryptu.
