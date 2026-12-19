@@ -5721,6 +5721,20 @@ class TestTelegramCommandParsing(unittest.TestCase):
             ik.handle_telegram_updates()
         return handle_command, send, save_offset
 
+    def test_command_exception_reply_is_html_escaped(self):
+        with mock.patch.object(ik, "TELEGRAM_CHAT_ID", self.CHAT_ID), \
+             mock.patch.object(ik, "load_telegram_offset", return_value=100), \
+             mock.patch.object(ik, "telegram_get_updates",
+                               return_value=[self._message(100, "/status")]), \
+             mock.patch.object(ik, "save_telegram_offset"), \
+             mock.patch.object(ik, "handle_command", side_effect=ValueError("<b> & x")), \
+             mock.patch.object(ik, "telegram_send_message") as send, \
+             mock.patch.object(ik, "log"):
+            ik.handle_telegram_updates()
+        reply = send.call_args.args[0]
+        self.assertIn("&lt;b&gt; &amp; x", reply)
+        self.assertNotIn("<b>", reply)
+
     def test_bot_name_suffix_is_stripped(self):
         handle_command, send, _ = self._handle([self._message(100, "/status@MojBot")])
         handle_command.assert_called_once_with("/status", "")
@@ -8873,12 +8887,33 @@ class TestUiLanguageAtStartup(unittest.TestCase):
             home_dir,
         )
 
-    def test_default_is_english_with_hint_in_log(self):
-        result = self._run("")
-        self.assertEqual(result.returncode, 0, msg=result.stderr)
-        self.assertIn("LANG=en", result.stdout)
-        self.assertIn("UI_LANGUAGE is not set", result.stdout)
-        self.assertIn("UI_LANGUAGE=pl", result.stdout)
+    def test_default_is_english_with_hint_in_log_only_once(self):
+        home_dir = _make_isolated_home(self.BASE_ENV, ui_language=None)
+        code = "import ikea_okazje as ik\nik.initialize_runtime()\nprint('LANG=' + ik.UI_LANGUAGE)\n"
+        first = _run_python_code(code, home_dir)
+        self.assertEqual(first.returncode, 0, msg=first.stderr)
+        self.assertIn("LANG=en", first.stdout)
+        self.assertIn("UI_LANGUAGE is not set", first.stdout)
+        self.assertIn("UI_LANGUAGE=pl", first.stdout)
+        # Kolejne starty (np. cron co 30 min) bez przypomnienia.
+        second = _run_python_code(code, home_dir)
+        self.assertEqual(second.returncode, 0, msg=second.stderr)
+        self.assertIn("LANG=en", second.stdout)
+        self.assertNotIn("UI_LANGUAGE is not set", second.stdout)
+        with open(os.path.join(home_dir, ".ikea_okazje_dynamic.json"), encoding="utf-8") as f:
+            self.assertIs(json.load(f)["ui_language_hint_shown"], True)
+
+    def test_hint_flag_survives_reload_of_older_state_file(self):
+        home_dir = _make_isolated_home(self.BASE_ENV, ui_language=None)
+        with open(os.path.join(home_dir, ".ikea_okazje_dynamic.json"), "w", encoding="utf-8") as f:
+            json.dump({"search_terms": ["stall"], "store_ids": ["294"]}, f)
+        code = "import ikea_okazje as ik\nik.initialize_runtime()\n"
+        first = _run_python_code(code, home_dir)
+        self.assertIn("UI_LANGUAGE is not set", first.stdout)
+        second = _run_python_code(code, home_dir)
+        self.assertNotIn("UI_LANGUAGE is not set", second.stdout)
+        with open(os.path.join(home_dir, ".ikea_okazje_dynamic.json"), encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["search_terms"], ["stall"])
 
     def test_explicit_language_without_hint(self):
         for language in ("pl", "en"):
