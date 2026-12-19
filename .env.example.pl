@@ -26,8 +26,8 @@
 
 # =============================== PODSTAWY ===============================
 # --- Jezyk odpowiedzi bota, powiadomien i bledow konfiguracji: pl albo en.
-#     Bez tego wpisu skrypt dziala po angielsku (en) i przypomina o tym
-#     w logu. Komendy bota dzialaja w obu jezykach (/dodaj i /add itd.). ---
+#     Bez tego wpisu skrypt dziala po angielsku (en) i pisze o tym
+#     raz w logu. Komendy bota dzialaja w obu jezykach (/dodaj i /add itd.). ---
 UI_LANGUAGE='pl'
 #
 

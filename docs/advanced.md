@@ -56,7 +56,7 @@ file lives outside the repo and is never overwritten.
 
 | Field | Description | Default |
 |---|---|---|
-| `UI_LANGUAGE` | language of bot replies, notifications (Telegram, e-mail), alerts and configuration errors: `en` (English) or `pl` (Polish). Logs are always in English. Without this entry the script runs in English and logs a reminder about it | `en` |
+| `UI_LANGUAGE` | language of bot replies, notifications (Telegram, e-mail), alerts and configuration errors: `en` (English) or `pl` (Polish). Logs are always in English. Without this entry the script runs in English and says so once in the log (on the first start) | `en` |
 | `SMTP_MODE` | `gmail`, `local587`, `exim` or `disabled` | `gmail` |
 | `SMTP_USER`, `SMTP_PASS` | SMTP login/password - required for `gmail`/`local587`, not used for `exim` (no authentication) | - |
 | `EMAIL_TO` | recipient - required when e-mail is enabled. If you do not set `EMAIL_TO`, the `gmail`/`local587` modes use `SMTP_USER`; in `exim` mode `EMAIL_TO` must be set explicitly | - |
