@@ -1,4 +1,4 @@
-# ikeaokazje
+# ikea-circular-watch
 
 [English](README.md) | **Polski**
 
@@ -21,8 +21,8 @@ Potrzebujesz Pythona 3.10 lub nowszego.
 **1. Pobierz skrypt i zainstaluj zależność:**
 
 ```
-git clone https://github.com/pawelstecki/ikeaokazje.git
-cd ikeaokazje
+git clone https://github.com/pawelstecki/ikea-circular-watch.git
+cd ikea-circular-watch
 python3 -m pip install -r requirements.txt
 ```
 
@@ -66,7 +66,7 @@ powiadomień. Kolejne powiadomią tylko o nowych ofertach.
 ścieżki na swoje):
 
 ```
-*/30 * * * * /usr/bin/flock -n /home/YOUR_USER/.ikea_okazje.lock /usr/bin/python3 /home/YOUR_USER/ikeaokazje/ikea_okazje.py >> /home/YOUR_USER/ikea_okazje.log 2>&1
+*/30 * * * * /usr/bin/flock -n /home/YOUR_USER/.ikea_okazje.lock /usr/bin/python3 /home/YOUR_USER/ikea-circular-watch/ikea_okazje.py >> /home/YOUR_USER/ikea_okazje.log 2>&1
 ```
 
 Gotowe. Wolisz usługę systemd, w której bot odpowiada od razu, albo masz

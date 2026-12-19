@@ -1,4 +1,4 @@
-# ikeaokazje - szczegóły dla zaawansowanych
+# ikea-circular-watch - szczegóły dla zaawansowanych
 
 [English](advanced.md) | **Polski**
 
@@ -282,6 +282,13 @@ zgłoś issue z wpisem z logu i plikiem `~/.ikea_okazje_last_raw.json`.
 Po `git pull` uruchom skrypt raz ręcznie (patrz "Ręczne uruchomienie")
 i sprawdź, czy startuje bez błędu. Co się zmieniło:
 
+- **Repozytorium nazywa się teraz `ikea-circular-watch`** (dawniej `ikeaokazje`).
+  Istniejąca kopia nie wymaga żadnych zmian: stary adres GitHuba przekierowuje,
+  więc `git pull` działa dalej, a nazwa katalogu, ścieżki w cronie i systemd,
+  plik ustawień i pliki stanu zostają ważne. Żeby mimo to zmienić adres:
+  `git remote set-url origin https://github.com/pawelstecki/ikea-circular-watch.git`.
+  Nowe instalacje klonują się do katalogu `ikea-circular-watch`.
+
 - **Filtry z Telegrama i limit ceny dla słowa:** `/maxcena`, `/minrabat`
   i `/dodaj sofa<=1500` - patrz "Wyszukiwanie i powiadomienia".
   `MAX_PRICE`/`MIN_DISCOUNT_PERCENT` z `.env` działają jak dotąd, dopóki
@@ -334,7 +341,7 @@ i sprawdź, czy startuje bez błędu. Co się zmieniło:
 - **Nowy plik stanu** `~/.ikea_okazje_last_matches.json` (dla `/oferty`);
   istniejące pliki stanu są uzupełniane automatycznie.
 - **Plik usługi systemd:** `ExecStart=` wskazuje teraz
-  `/home/YOUR_USER/ikeaokazje/ikea_okazje.py` (katalog repo),
+  `/home/YOUR_USER/ikea-circular-watch/ikea_okazje.py` (katalog repo),
   doszły m.in. `RestartPreventExitStatus=75 78` i `TimeoutStopSec=180`.
   Skopiuj plik ponownie (patrz "systemd"), popraw użytkownika i ścieżki,
   potem `sudo systemctl daemon-reload` i `sudo systemctl restart ikea-okazje`.
@@ -355,7 +362,7 @@ blokada jest zajęta, ta kopia procesu po prostu wychodzi, więc cykle
 nigdy się nie kolejkują i dwie kopie nigdy nie działają naraz.
 
 Przykłady poniżej zakładają repozytorium sklonowane do
-`/home/YOUR_USER/ikeaokazje` i plik blokady
+`/home/YOUR_USER/ikea-circular-watch` i plik blokady
 `/home/YOUR_USER/.ikea_okazje.lock` - podmień obie ścieżki na
 swoje rzeczywiste (skrypt nie musi leżeć bezpośrednio w katalogu
 domowym), ale użyj **tych samych** we wszystkich trzech miejscach
@@ -378,7 +385,7 @@ crontab -e
 ```
 
 ```
-*/30 * * * * /usr/bin/flock -n /home/YOUR_USER/.ikea_okazje.lock /usr/bin/python3 /home/YOUR_USER/ikeaokazje/ikea_okazje.py >> /home/YOUR_USER/ikea_okazje.log 2>&1
+*/30 * * * * /usr/bin/flock -n /home/YOUR_USER/.ikea_okazje.lock /usr/bin/python3 /home/YOUR_USER/ikea-circular-watch/ikea_okazje.py >> /home/YOUR_USER/ikea_okazje.log 2>&1
 ```
 
 Prostsze, ale reakcja na komendy Telegrama i nowe oferty ograniczona do
@@ -408,7 +415,7 @@ zakończenie i nie zrestartować usługi (dostaniesz ostrzeżenie w logach).
 
 Instalacja (w pliku usługi podmień `YOUR_USER` na swojego
 użytkownika; jeśli repo jest sklonowane gdzie indziej niż
-`/home/YOUR_USER/ikeaokazje`, popraw też ścieżki w `ExecStart=`):
+`/home/YOUR_USER/ikea-circular-watch`, popraw też ścieżki w `ExecStart=`):
 
 ```
 sudo cp ikea-okazje.service /etc/systemd/system/
@@ -471,7 +478,7 @@ kolidować z cronem/systemd. Użyj tej samej blokady:
 
 ```
 /usr/bin/flock -n /home/YOUR_USER/.ikea_okazje.lock \
-  /usr/bin/python3 /home/YOUR_USER/ikeaokazje/ikea_okazje.py
+  /usr/bin/python3 /home/YOUR_USER/ikea-circular-watch/ikea_okazje.py
 ```
 
 ## Windows: Harmonogram zadań albo WSL
@@ -500,8 +507,8 @@ jako administrator):
 
 ```powershell
 cd $HOME
-git clone https://github.com/pawelstecki/ikeaokazje.git
-cd ikeaokazje
+git clone https://github.com/pawelstecki/ikea-circular-watch.git
+cd ikea-circular-watch
 py -3 -m venv .venv
 .venv\Scripts\python.exe -m pip install -r requirements.txt
 
@@ -544,7 +551,7 @@ $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew `
     -ExecutionTimeLimit (New-TimeSpan -Minutes 25)
 Register-ScheduledTask -TaskName "IKEA Okazje" -Action $action `
     -Trigger $trigger -Settings $settings `
-    -Description "ikeaokazje: sprawdzanie Okazji na okraglo (RUN_MODE=cron)"
+    -Description "ikea-circular-watch: sprawdzanie Okazji na okraglo (RUN_MODE=cron)"
 ```
 
 Co robią ustawienia:
@@ -591,7 +598,7 @@ działa.
 To samo w GUI (`taskschd.msc`): "Utwórz zadanie...", karta "Wyzwalacze" -
 "Jednorazowo", "Powtarzaj zadanie co: 30 minut" na czas
 nieokreślony; "Akcje" - program `cmd.exe`, argumenty
-`/c "C:\Users\YOUR_USER\ikeaokazje\windows\ikea-okazje.cmd"`;
+`/c "C:\Users\YOUR_USER\ikea-circular-watch\windows\ikea-okazje.cmd"`;
 "Warunki" - "Uruchom tylko wtedy, gdy jest dostępne połączenie sieciowe",
 odznacz "Uruchom zadanie tylko wtedy, gdy komputer jest zasilany
 z sieci"; "Ustawienia" - "Uruchom zadanie jak najszybciej po pominięciu
@@ -625,8 +632,8 @@ jest wolniejszy, a `chmod` i bit wykonywania zależą od opcji montowania):
 ```
 sudo apt install python3-venv git
 cd ~
-git clone https://github.com/pawelstecki/ikeaokazje.git
-cd ikeaokazje
+git clone https://github.com/pawelstecki/ikea-circular-watch.git
+cd ikea-circular-watch
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
 mkdir -p ~/.config
@@ -643,7 +650,7 @@ automatycznie (bez `.venv` - `/usr/bin/python3`), bierze tę samą blokadę
 `IKEA_OKAZJE_LOCK` i `IKEA_OKAZJE_LOG`. Test w WSL:
 
 ```
-~/ikeaokazje/windows/ikea-okazje-wsl.sh
+~/ikea-circular-watch/windows/ikea-okazje-wsl.sh
 tail -n 20 ~/ikea_okazje.log
 ```
 
@@ -656,7 +663,7 @@ sprawdzisz przez `wsl -l -v`, a ścieżkę katalogu domowego WSL przez
 
 ```powershell
 $distro = "Ubuntu"
-$script = "/home/YOUR_USER/ikeaokazje/windows/ikea-okazje-wsl.sh"
+$script = "/home/YOUR_USER/ikea-circular-watch/windows/ikea-okazje-wsl.sh"
 $action = New-ScheduledTaskAction -Execute "wsl.exe" `
     -Argument "-d $distro --exec $script"
 $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) `
@@ -667,7 +674,7 @@ $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew `
     -ExecutionTimeLimit (New-TimeSpan -Minutes 25)
 Register-ScheduledTask -TaskName "IKEA Okazje (WSL)" -Action $action `
     -Trigger $trigger -Settings $settings `
-    -Description "ikeaokazje w WSL: sprawdzanie Okazji na okraglo (RUN_MODE=cron)"
+    -Description "ikea-circular-watch w WSL: sprawdzanie Okazji na okraglo (RUN_MODE=cron)"
 ```
 
 Ustawienia znaczą to samo co w wariancie natywnym. Zadanie WSL zostaw
