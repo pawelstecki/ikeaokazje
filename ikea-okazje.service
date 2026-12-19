@@ -18,7 +18,7 @@ Environment=PYTHONUNBUFFERED=1
 # service ends as "failed" instead of restarting every 15 s - fix .env and
 # run systemctl restart.
 # Other error codes are restarted (Restart=on-failure).
-ExecStart=/usr/bin/flock -n -E 75 /home/YOUR_USER/.ikea_okazje.lock /usr/bin/python3 /home/YOUR_USER/ikeaokazje/ikea_okazje.py
+ExecStart=/usr/bin/flock -n -E 75 /home/YOUR_USER/.ikea_okazje.lock /usr/bin/python3 /home/YOUR_USER/ikea-circular-watch/ikea_okazje.py
 Restart=on-failure
 RestartSec=15
 RestartPreventExitStatus=75 78

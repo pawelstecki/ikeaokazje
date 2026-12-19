@@ -1,4 +1,4 @@
-# ikeaokazje - advanced guide
+# ikea-circular-watch - advanced guide
 
 **English** | [Polski](zaawansowane.md)
 
@@ -288,6 +288,13 @@ issue with the log entry and the file `~/.ikea_okazje_last_raw.json`.
 After `git pull`, run the script once by hand (see "Running manually") and
 check that it starts without an error. What has changed:
 
+- **Repository renamed to `ikea-circular-watch`** (formerly `ikeaokazje`). Nothing
+  to do for an existing copy: the old GitHub address redirects, so `git pull`
+  keeps working, and the old directory name, cron/systemd paths, settings file
+  and state files stay valid. To switch the remote anyway: `git remote
+  set-url origin https://github.com/pawelstecki/ikea-circular-watch.git`.
+  New installs clone into the directory `ikea-circular-watch`.
+
 - **Filters from Telegram and a price limit per keyword:** `/maxprice`,
   `/mindiscount` and `/add sofa<=1500` - see "Search and notifications".
   `MAX_PRICE`/`MIN_DISCOUNT_PERCENT` from `.env` work as before until you
@@ -340,7 +347,7 @@ check that it starts without an error. What has changed:
 - **New state file** `~/.ikea_okazje_last_matches.json` (for `/offers`);
   existing state files are filled in automatically.
 - **systemd service file:** `ExecStart=` now points to
-  `/home/YOUR_USER/ikeaokazje/ikea_okazje.py` (the repo directory), and
+  `/home/YOUR_USER/ikea-circular-watch/ikea_okazje.py` (the repo directory), and
   among others `RestartPreventExitStatus=75 78` and `TimeoutStopSec=180`
   were added. Copy the file again (see "systemd (RUN_MODE=daemon)"), fix the
   user and paths, then run `sudo systemctl daemon-reload` and
@@ -362,7 +369,7 @@ this copy of the process simply exits, so cycles never queue up and two
 copies never run at once.
 
 The examples below assume the repository is cloned to
-`/home/YOUR_USER/ikeaokazje` and the lock file is
+`/home/YOUR_USER/ikea-circular-watch` and the lock file is
 `/home/YOUR_USER/.ikea_okazje.lock`. Replace both paths with your real ones
 (the script does not have to live directly in the home directory), but use
 **the same** paths in all three places (cron, systemd, manual run).
@@ -383,7 +390,7 @@ crontab -e
 ```
 
 ```
-*/30 * * * * /usr/bin/flock -n /home/YOUR_USER/.ikea_okazje.lock /usr/bin/python3 /home/YOUR_USER/ikeaokazje/ikea_okazje.py >> /home/YOUR_USER/ikea_okazje.log 2>&1
+*/30 * * * * /usr/bin/flock -n /home/YOUR_USER/.ikea_okazje.lock /usr/bin/python3 /home/YOUR_USER/ikea-circular-watch/ikea_okazje.py >> /home/YOUR_USER/ikea_okazje.log 2>&1
 ```
 
 Simpler, but the reaction to Telegram commands and new offers is limited to
@@ -412,7 +419,7 @@ exits with status 0. systemd may treat this as a normal exit and not
 restart the service (you get a warning in the logs).
 
 Installation (in the service file replace `YOUR_USER` with your user; if
-the repo is cloned somewhere other than `/home/YOUR_USER/ikeaokazje`, also
+the repo is cloned somewhere other than `/home/YOUR_USER/ikea-circular-watch`, also
 fix the paths in `ExecStart=`):
 
 ```
@@ -477,7 +484,7 @@ with cron/systemd. Use the same lock:
 
 ```
 /usr/bin/flock -n /home/YOUR_USER/.ikea_okazje.lock \
-  /usr/bin/python3 /home/YOUR_USER/ikeaokazje/ikea_okazje.py
+  /usr/bin/python3 /home/YOUR_USER/ikea-circular-watch/ikea_okazje.py
 ```
 
 ## Windows: Task Scheduler or WSL
@@ -506,8 +513,8 @@ normal one, not as administrator):
 
 ```powershell
 cd $HOME
-git clone https://github.com/pawelstecki/ikeaokazje.git
-cd ikeaokazje
+git clone https://github.com/pawelstecki/ikea-circular-watch.git
+cd ikea-circular-watch
 py -3 -m venv .venv
 .venv\Scripts\python.exe -m pip install -r requirements.txt
 
@@ -551,7 +558,7 @@ $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew `
     -ExecutionTimeLimit (New-TimeSpan -Minutes 25)
 Register-ScheduledTask -TaskName "IKEA Okazje" -Action $action `
     -Trigger $trigger -Settings $settings `
-    -Description "ikeaokazje: checking IKEA second-hand offers (RUN_MODE=cron)"
+    -Description "ikea-circular-watch: checking IKEA second-hand offers (RUN_MODE=cron)"
 ```
 
 What the settings do:
@@ -598,7 +605,7 @@ error while checking, sending or with a state file (details in the log),
 The same in the GUI (`taskschd.msc`): "Create Task...", "Triggers" tab -
 "One time", "Repeat task every: 30 minutes" for a duration of
 "Indefinitely"; "Actions" - program `cmd.exe`, arguments
-`/c "C:\Users\YOUR_USER\ikeaokazje\windows\ikea-okazje.cmd"`;
+`/c "C:\Users\YOUR_USER\ikea-circular-watch\windows\ikea-okazje.cmd"`;
 "Conditions" - "Start only if the following network connection is
 available", uncheck "Start the task only if the computer is on AC power";
 "Settings" - "Run task as soon as possible after a scheduled start is
@@ -631,8 +638,8 @@ slower, and `chmod` and the executable bit depend on the mount options):
 ```
 sudo apt install python3-venv git
 cd ~
-git clone https://github.com/pawelstecki/ikeaokazje.git
-cd ikeaokazje
+git clone https://github.com/pawelstecki/ikea-circular-watch.git
+cd ikea-circular-watch
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
 mkdir -p ~/.config
@@ -650,7 +657,7 @@ to `~/ikea_okazje.log`. You can change the paths with the
 Test in WSL:
 
 ```
-~/ikeaokazje/windows/ikea-okazje-wsl.sh
+~/ikea-circular-watch/windows/ikea-okazje-wsl.sh
 tail -n 20 ~/ikea_okazje.log
 ```
 
@@ -663,7 +670,7 @@ path with `echo $HOME` in WSL:
 
 ```powershell
 $distro = "Ubuntu"
-$script = "/home/YOUR_USER/ikeaokazje/windows/ikea-okazje-wsl.sh"
+$script = "/home/YOUR_USER/ikea-circular-watch/windows/ikea-okazje-wsl.sh"
 $action = New-ScheduledTaskAction -Execute "wsl.exe" `
     -Argument "-d $distro --exec $script"
 $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) `
@@ -674,7 +681,7 @@ $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew `
     -ExecutionTimeLimit (New-TimeSpan -Minutes 25)
 Register-ScheduledTask -TaskName "IKEA Okazje (WSL)" -Action $action `
     -Trigger $trigger -Settings $settings `
-    -Description "ikeaokazje in WSL: checking IKEA second-hand offers (RUN_MODE=cron)"
+    -Description "ikea-circular-watch in WSL: checking IKEA second-hand offers (RUN_MODE=cron)"
 ```
 
 The settings mean the same as in the native variant. Leave the WSL task
