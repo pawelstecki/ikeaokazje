@@ -69,7 +69,7 @@ Pola `.env` (pełny opis i przykłady w `.env.example.pl`):
 | `COUNTRY` | kraj sklepów podanych bez przedrostka (dwuliterowy kod, np. `de`); ustaw raz, przed pierwszym startem | `pl` |
 | `COUNTRY_LANGUAGES` | inny język strony IKEA dla kraju albo kraj spoza wbudowanej listy, format `kraj:język,...`, np. `ch:fr,be:fr` | wbudowana lista |
 | `STORE_URL_SLUGS` | nadpisanie/rozszerzenie wbudowanej mapy sklepów dla linków rezerwacji, format `ID:slug,kraj:ID:slug` (patrz niżej) | brak |
-| `SEARCH_TERMS`, `SEARCH_ARTICLE_NUMBERS` | szukane frazy / numery artykułu - tylko na pierwszym starcie | `Stall` / brak |
+| `SEARCH_TERMS`, `SEARCH_ARTICLE_NUMBERS` | szukane frazy / numery artykułu - tylko na pierwszym starcie; słowo może mieć własny limit ceny, np. `sofa<=1500` (patrz "Wyszukiwanie i powiadomienia") | `Stall` / brak |
 | `MIN_DISCOUNT_PERCENT`, `MAX_PRICE`, `KEYWORDS_EXCLUDE` | filtry, domyślnie wyłączone; `MIN_DISCOUNT_PERCENT`/`MAX_PRICE` muszą być liczbą >= 0 (np. `299.99` albo `299,99`; `MIN_DISCOUNT_PERCENT` może mieć `%`, np. `30%`) | brak |
 | `MAX_PRICE_<WALUTA>` | limit ceny dla jednej waluty, np. `MAX_PRICE_EUR=80`, `MAX_PRICE_CZK=2000`; `MAX_PRICE` dotyczy wtedy pozostałych walut | brak |
 | `MATCH_WHOLE_WORDS` | `true` - słowa kluczowe pasują tylko jako całe słowa/frazy (patrz "Wyszukiwanie i powiadomienia") | `false` |
@@ -281,6 +281,11 @@ zgłoś issue z wpisem z logu i plikiem `~/.ikea_okazje_last_raw.json`.
 
 Po `git pull` uruchom skrypt raz ręcznie (patrz "Ręczne uruchomienie")
 i sprawdź, czy startuje bez błędu. Co się zmieniło:
+
+- **Filtry z Telegrama i limit ceny dla słowa:** `/maxcena`, `/minrabat`
+  i `/dodaj sofa<=1500` - patrz "Wyszukiwanie i powiadomienia".
+  `MAX_PRICE`/`MIN_DISCOUNT_PERCENT` z `.env` działają jak dotąd, dopóki
+  nie zmienisz ich z Telegrama.
 
 - **Język bota i powiadomień (`UI_LANGUAGE`).** Domyślnie skrypt działa
   teraz po angielsku. Żeby zostać przy polskim, dopisz do
@@ -709,6 +714,31 @@ powiadomienie także wtedy, gdy jego tytuł albo opis zawiera wykluczone
 słowo, bo numer wpisujesz celowo. Filtry `MIN_DISCOUNT_PERCENT` i
 `MAX_PRICE` obowiązują w obu przypadkach.
 
+**Limit ceny dla jednego słowa.** Dopisz do słowa `<=cena`, np.
+`SEARCH_TERMS=kallax,sofa<=1500` albo `/dodaj sofa<=1500`. Produkt
+znaleziony po tym słowie ma własny limit zamiast `MAX_PRICE`, więc możesz
+jednocześnie szukać taniego KALLAXA (`MAX_PRICE=150`) i sofy do 1500 zł.
+Z walutą (`/dodaj sofa<=80 EUR`) limit dotyczy tylko ofert w tej walucie,
+pozostałe mają `MAX_PRICE_<WALUTA>`/`MAX_PRICE`. Gdy produkt pasuje do
+kilku słów, wygrywa najłagodniejszy limit (słowo bez własnego limitu
+liczy się jako `MAX_PRICE`). Produkt znaleziony po numerze artykułu ma
+`MAX_PRICE`. `/dodaj sofa<=1200` dla słowa, które już jest na liście,
+zmienia jego limit, `/dodaj sofa` usuwa limit, a `/usun sofa` usuwa słowo.
+W `.env` część dziesiętną pisz po kropce (`lampa<=49.90`), bo przecinek
+rozdziela słowa; w Telegramie działa i kropka, i przecinek.
+`MIN_DISCOUNT_PERCENT` działa jak dotąd.
+
+**Filtry z Telegrama.** `/maxcena 300` ustawia `MAX_PRICE`, `/maxcena EUR
+80` (albo `/maxcena 80 EUR`) - `MAX_PRICE_EUR`, a `/minrabat 30` -
+`MIN_DISCOUNT_PERCENT`. `wyłącz` (albo `off`) wyłącza filtr (`/maxcena
+wyłącz`, `/maxcena EUR wyłącz` - oferty w EUR mają wtedy ogólny limit,
+`/minrabat wyłącz`). `reset` wraca do wartości z `.env` (`/maxcena reset`,
+`/maxcena EUR reset`, `/minrabat reset`). Bez argumentu komenda pokazuje
+aktualne wartości. Zmiana działa od następnego sprawdzenia i jest zapisana
+w `~/.ikea_okazje_dynamic.json` (klucz `"filter_overrides"`), więc
+przetrwa restart. Filtr, którego nie zmieniałeś z Telegrama, dalej idzie
+z `.env`; `/status` pokazuje, że filtry zmieniono z Telegrama.
+
 Każde powiadomienie o ofercie zawiera cenę, rabat, stan produktu, numer
 artykułu, numer oferty i link do rezerwacji (jeśli oferta ma numer
 i skrypt zna slug sklepu - w przeciwnym razie zamiast linku dostajesz
@@ -735,13 +765,15 @@ Wiadomości e-mail używają analogicznego grupowania.
 ### Komendy Telegrama
 
 ```
-/dodaj <słowo>           /add           - dodaj słowo kluczowe
+/dodaj <słowo>[<=cena]   /add           - dodaj słowo kluczowe, opcjonalnie z własnym limitem ceny
 /usun <słowo>            /remove        - usuń słowo kluczowe
 /numer <nr>              /number        - dodaj numer artykułu (kropki/spacje są ignorowane)
 /usunnumer <nr>          /removenumber  - usuń numer artykułu
 /sklepy [kraj] [miasto]  /stores        - pokaż aktywne i dostępne sklepy (np. /sklepy de)
 /dodajsklep <ID>         /addstore      - dodaj sklep do monitoringu (z innego kraju: de:324)
 /usunsklep <ID>          /removestore   - usuń sklep z monitoringu
+/maxcena [waluta] <cena> /maxprice      - limit ceny; wyłącz, reset (patrz "Wyszukiwanie i powiadomienia")
+/minrabat <procent>      /mindiscount   - minimalny rabat; wyłącz, reset
 /status                  /status        - sklepy/słowa/numery/filtry i stan sprawdzania
 /oferty                  /offers        - dopasowania z ostatniego sprawdzenia
 /sprawdz                 /check         - sprawdź oferty teraz (najczęściej co 5 min)
@@ -805,7 +837,8 @@ jako nową wiadomość.
 
 - `~/.ikea_okazje_dynamic.json` - aktywne sklepy, słowa i numery
   artykułów (źródło prawdy po pierwszym starcie, patrz wyżej), plus stan
-  backoffu, alertu dostępu i alertu o awarii monitora (opisane niżej)
+  backoffu, alertu dostępu i alertu o awarii monitora (opisane niżej),
+  filtry zmienione z Telegrama (`"filter_overrides"`)
   oraz czas startu ostatniego sprawdzenia (`"last_check_started_at"`,
   limit dla `/sprawdz`).
 - `~/.ikea_okazje_seen_offers.json` - stan dostawy ofert per kanał:

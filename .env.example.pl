@@ -112,6 +112,8 @@ STORE_IDS=294
 # Sklep z innego kraju: <kraj>:<numer>, np. STORE_IDS=294,de:324 (numery
 # pokazuje komenda /sklepy de w Telegramie). Wiecej w czesci ZAAWANSOWANE.
 
+# Slowo moze miec wlasny limit ceny zamiast MAX_PRICE, np. sofa<=1500 albo
+# sofa<=80 EUR (tutaj czesc dziesietna po kropce: lampa<=49.90).
 SEARCH_TERMS=Stall,poscie
 # Numery artykulu sa normalizowane do samych cyfr - mozesz wpisywac je z
 # kropkami albo spacjami (np. "905.574.19" lub "905 574 19"), to i tak
@@ -141,6 +143,9 @@ SEARCH_TERMS=Stall,poscie
 # Limit ceny dla jednej waluty (MAX_PRICE_<WALUTA>) - przy sklepach z kilku
 # krajow. MAX_PRICE dotyczy wtedy pozostalych walut, np. 300 zl i 80 EUR:
 # MAX_PRICE_EUR=80
+# MIN_DISCOUNT_PERCENT i MAX_PRICE(_<WALUTA>) zmienisz tez z Telegrama
+# (/minrabat, /maxcena); taka zmiana ma pierwszenstwo przed tym plikiem
+# do /minrabat reset albo /maxcena reset.
 # KEYWORDS_EXCLUDE=front,uchwyt,noga,sruba
 
 # Jesli 'true', slowo kluczowe pasuje tylko jako cale slowo/fraza (tuz

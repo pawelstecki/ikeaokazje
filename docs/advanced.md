@@ -68,7 +68,7 @@ file lives outside the repo and is never overwritten.
 | `COUNTRY` | country of stores given without a prefix (two-letter code, e.g. `de`); set it once, before the first run | `pl` |
 | `COUNTRY_LANGUAGES` | a different IKEA website language for a country, or a country outside the built-in list, format `country:language,...`, e.g. `ch:fr,be:fr` | built-in list |
 | `STORE_URL_SLUGS` | override/extension of the built-in store map for reservation links, format `ID:slug,country:ID:slug` (see below) | none |
-| `SEARCH_TERMS`, `SEARCH_ARTICLE_NUMBERS` | search phrases / article numbers - first run only | `Stall` / none |
+| `SEARCH_TERMS`, `SEARCH_ARTICLE_NUMBERS` | search phrases / article numbers - first run only; a keyword may have its own price limit, e.g. `sofa<=1500` (see "Search and notifications") | `Stall` / none |
 | `MIN_DISCOUNT_PERCENT`, `MAX_PRICE`, `KEYWORDS_EXCLUDE` | filters, off by default; `MIN_DISCOUNT_PERCENT`/`MAX_PRICE` must be a number >= 0 (e.g. `299.99` or `299,99`; `MIN_DISCOUNT_PERCENT` may have `%`, e.g. `30%`) | none |
 | `MAX_PRICE_<CURRENCY>` | price limit for one currency, e.g. `MAX_PRICE_EUR=80`, `MAX_PRICE_CZK=2000`; `MAX_PRICE` then applies to the other currencies | none |
 | `MATCH_WHOLE_WORDS` | `true` - keywords match only as whole words/phrases (see "Search and notifications") | `false` |
@@ -287,6 +287,11 @@ issue with the log entry and the file `~/.ikea_okazje_last_raw.json`.
 
 After `git pull`, run the script once by hand (see "Running manually") and
 check that it starts without an error. What has changed:
+
+- **Filters from Telegram and a price limit per keyword:** `/maxprice`,
+  `/mindiscount` and `/add sofa<=1500` - see "Search and notifications".
+  `MAX_PRICE`/`MIN_DISCOUNT_PERCENT` from `.env` work as before until you
+  change them from Telegram.
 
 - **Bot and notification language (`UI_LANGUAGE`).** The script now runs in
   English by default. To keep Polish, add the line `UI_LANGUAGE=pl` to
@@ -715,6 +720,32 @@ even when its title or description contains an excluded word, because you
 enter the number on purpose. The `MIN_DISCOUNT_PERCENT` and `MAX_PRICE`
 filters apply in both cases.
 
+**Price limit for one keyword.** Add `<=price` to a keyword, e.g.
+`SEARCH_TERMS=kallax,sofa<=1500` or `/add sofa<=1500`. A product found by
+that keyword uses its own limit instead of `MAX_PRICE`, so you can look for
+a cheap KALLAX (`MAX_PRICE=150`) and a sofa up to 1500 at the same time.
+With a currency (`/add sofa<=80 EUR`) the limit applies only to offers in
+that currency; other currencies use `MAX_PRICE_<CURRENCY>`/`MAX_PRICE`.
+When a product matches several keywords, the most permissive limit wins (a
+keyword without its own limit counts as `MAX_PRICE`). A product found by
+article number uses `MAX_PRICE`. `/add sofa<=1200` for a keyword that is
+already on the list changes its limit, `/add sofa` removes the limit and
+`/remove sofa` removes the keyword. In `.env` write decimals with a dot
+(`lampa<=49.90`), because the comma separates keywords; in Telegram both
+work. `MIN_DISCOUNT_PERCENT` applies as before.
+
+**Filters from Telegram.** `/maxprice 300` sets `MAX_PRICE`, `/maxprice EUR
+80` (or `/maxprice 80 EUR`) sets `MAX_PRICE_EUR`, and `/mindiscount 30` sets
+`MIN_DISCOUNT_PERCENT`. `off` disables a filter (`/maxprice off`,
+`/maxprice EUR off` - EUR offers then use the general limit,
+`/mindiscount off`). `reset` goes back to the values from `.env`
+(`/maxprice reset`, `/maxprice EUR reset`, `/mindiscount reset`). Without an
+argument the command shows the current values. The change applies from the
+next check and is saved in `~/.ikea_okazje_dynamic.json` (key
+`"filter_overrides"`), so it survives a restart. A filter that was not
+changed from Telegram still follows `.env`; `/status` notes when filters
+were changed from Telegram.
+
 Each offer notification contains the price, discount, product condition,
 article number, offer number and reservation link (if the offer has a
 number and the script knows the store slug; otherwise you get the offer
@@ -741,13 +772,15 @@ E-mail messages use the same grouping.
 ### Telegram commands
 
 ```
-/add <keyword>            /dodaj       - add a keyword
+/add <keyword>[<=price]   /dodaj       - add a keyword, optionally with its own price limit
 /remove <keyword>         /usun        - remove a keyword
 /number <no>              /numer       - add an article number (dots/spaces are ignored)
 /removenumber <no>        /usunnumer   - remove an article number
 /stores [country] [city]  /sklepy      - show active and available stores (e.g. /stores de)
 /addstore <ID>            /dodajsklep  - add a store to monitoring (from another country: de:324)
 /removestore <ID>         /usunsklep   - remove a store from monitoring
+/maxprice [CUR] <price>   /maxcena     - price limit; off, reset (see "Search and notifications")
+/mindiscount <percent>    /minrabat    - minimum discount; off, reset
 /status                   /status      - stores/keywords/numbers/filters and check status
 /offers                   /oferty      - matches from the last check
 /check                    /sprawdz     - check offers now (at most every 5 min)
@@ -811,7 +844,8 @@ message.
 - `~/.ikea_okazje_dynamic.json` - active stores, keywords and article
   numbers (the source of truth after the first run, see above), plus the
   state of the backoff, the access alert and the monitor failure alert
-  (described below) and the start time of the last check
+  (described below), filters changed from Telegram (`"filter_overrides"`)
+  and the start time of the last check
   (`"last_check_started_at"`, the limit for `/check`).
 - `~/.ikea_okazje_seen_offers.json` - offer delivery state per channel:
   `seen` (offers delivered by all enabled channels, not reported again) and

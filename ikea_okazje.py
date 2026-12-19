@@ -8,7 +8,8 @@ when a wanted product shows up.
 
 Telegram commands (only from the TELEGRAM_CHAT_ID chat); the Polish
 aliases in parentheses work regardless of UI_LANGUAGE:
-    /add <keyword> (/dodaj)          - add a keyword
+    /add <keyword>[<=price] (/dodaj) - add a keyword, optionally with its own
+                                       price limit (e.g. /add sofa<=1500)
     /remove <keyword> (/usun)        - remove a keyword
     /number <no> (/numer)            - add an article number
     /removenumber <no> (/usunnumer)  - remove an article number
@@ -17,6 +18,10 @@ aliases in parentheses work regardless of UI_LANGUAGE:
     /addstore <ID> (/dodajsklep)     - add a store to monitoring
                                        (other country: de:324)
     /removestore <ID> (/usunsklep)   - remove a store from monitoring
+    /maxprice [CUR] <price|off|reset> (/maxcena)
+                                     - price limit, e.g. /maxprice EUR 80
+    /mindiscount <percent|off|reset> (/minrabat)
+                                     - minimum discount
     /status                          - show monitored keywords/numbers/stores
                                        and check state (last check, backoff,
                                        alert)
@@ -679,6 +684,18 @@ def parse_max_prices_by_currency(env: dict) -> dict:
     return result
 
 
+def parse_search_terms_setting(raw) -> list:
+    """SEARCH_TERMS from .env -> keyword entries in canonical form (see
+    parse_search_term()); a bad price limit aborts startup with ConfigError."""
+    result = []
+    for entry in parse_list(raw, ["Stall"]):
+        parsed = parse_search_term(entry)
+        if parsed is None:
+            raise ConfigError(tr("config.search_term_invalid", value=entry, path=CONFIG_FILE))
+        result.append(format_search_term(*parsed))
+    return result
+
+
 def parse_store_ids_setting(raw) -> list:
     """STORE_IDS from .env -> list of store keys (see store_key()). An entry
     with an unknown country aborts startup with ConfigError."""
@@ -843,6 +860,14 @@ SEARCH_TERMS: list = []
 SEARCH_ARTICLE_NUMBERS: list = []
 STORE_IDS: list = []
 NORMALIZED_TERMS: list = []
+# Own price limit of each keyword, parallel to NORMALIZED_TERMS: (limit or None,
+# currency of the limit or None) - see parse_search_term().
+SEARCH_TERM_LIMITS: list = []
+# Filters from .env; MAX_PRICE, MAX_PRICE_BY_CURRENCY and MIN_DISCOUNT_PERCENT
+# are these values with the Telegram overrides applied (apply_filter_overrides()).
+ENV_MAX_PRICE = None
+ENV_MAX_PRICE_BY_CURRENCY: dict = {}
+ENV_MIN_DISCOUNT_PERCENT = None
 # Compiled NORMALIZED_TERMS patterns for MATCH_WHOLE_WORDS.
 WHOLE_WORD_TERM_PATTERNS: list = []
 NORMALIZED_EXCLUDE: list = []
@@ -1091,6 +1116,7 @@ def load_dynamic_state() -> dict:
             "health": migrate_health_state(data.get("health")),
             "last_check_started_at": _finite_float_or_none(data.get("last_check_started_at")),
             "ui_language_hint_shown": data.get("ui_language_hint_shown") is True,
+            "filter_overrides": sanitize_filter_overrides(data.get("filter_overrides")),
         }
         if (
             not had_store_ids
@@ -1112,6 +1138,7 @@ def load_dynamic_state() -> dict:
         "health": default_health_state(),
         "last_check_started_at": None,
         "ui_language_hint_shown": False,
+        "filter_overrides": {},
     }
     save_dynamic_state(state)
     return state
@@ -1219,11 +1246,115 @@ def compile_whole_word_patterns(normalized_terms) -> list:
     ]
 
 
+# Keyword with its own price limit: "sofa<=1500", "sofa <= 80 EUR", "lampa<=49,90".
+SEARCH_TERM_LIMIT_PATTERN = re.compile(
+    r"(.*?)\s*<=\s*([0-9]+(?:[.,][0-9]+)?)\s*([A-Za-z]{3})?\s*"
+)
+
+
+def parse_search_term(raw) -> "tuple | None":
+    """'kallax' -> ('kallax', None, None); 'sofa<=1500' -> ('sofa', 1500, None);
+    'sofa <= 80 eur' -> ('sofa', 80, 'EUR'). Empty text, or '<=' with a bad
+    limit or without a word -> None."""
+    text = str(raw).strip()
+    if "<=" not in text:
+        return (text, None, None) if text else None
+    match = SEARCH_TERM_LIMIT_PATTERN.fullmatch(text)
+    if not match or not match.group(1).strip():
+        return None
+    limit = float(match.group(2).replace(",", "."))
+    if limit.is_integer():
+        limit = int(limit)
+    currency = match.group(3).upper() if match.group(3) else None
+    return match.group(1).strip(), limit, currency
+
+
+def format_search_term(text, limit=None, currency=None) -> str:
+    """One canonical form of a keyword entry: 'sofa', 'sofa<=1500', 'sofa<=80 EUR'."""
+    if limit is None:
+        return text
+    return f"{text}<={limit}" + (f" {currency}" if currency else "")
+
+
+def search_term_text(raw) -> str:
+    """The keyword itself, without its price limit."""
+    parsed = parse_search_term(raw)
+    return parsed[0] if parsed else str(raw).strip()
+
+
 def refresh_normalized_terms() -> None:
-    """Call after every change of SEARCH_TERMS by a Telegram command."""
-    global NORMALIZED_TERMS, WHOLE_WORD_TERM_PATTERNS
-    NORMALIZED_TERMS = [normalize_text(t) for t in SEARCH_TERMS]
+    """Call after every change of SEARCH_TERMS (startup, Telegram commands)."""
+    global NORMALIZED_TERMS, WHOLE_WORD_TERM_PATTERNS, SEARCH_TERM_LIMITS
+    parsed_terms = [
+        parse_search_term(raw) or (str(raw).strip(), None, None) for raw in SEARCH_TERMS
+    ]
+    NORMALIZED_TERMS = [normalize_text(text) for text, _, _ in parsed_terms]
     WHOLE_WORD_TERM_PATTERNS = compile_whole_word_patterns(NORMALIZED_TERMS)
+    SEARCH_TERM_LIMITS = [(limit, currency) for _, limit, currency in parsed_terms]
+
+
+# ---------------- FILTERS CHANGED FROM TELEGRAM (/maxprice, /mindiscount) ----------------
+# DYNAMIC_STATE["filter_overrides"]: a key that is present overrides the .env
+# value (None = filter disabled); a missing key means "as in .env".
+#   {"max_price": 300 | None, "min_discount_percent": 30 | None,
+#    "max_price_by_currency": {"EUR": 80 | None}}
+# None for a currency removes its separate limit (it then uses the general one).
+CURRENCY_CODE_PATTERN = re.compile(r"[A-Za-z]{3}")
+
+
+def _valid_filter_value(value) -> bool:
+    return value is None or (_finite_float_or_none(value) is not None and value >= 0)
+
+
+def sanitize_filter_overrides(data) -> dict:
+    """Overrides from the state file with safe types; bad entries are dropped."""
+    result = {}
+    if not isinstance(data, dict):
+        return result
+    for key in ("max_price", "min_discount_percent"):
+        if key in data and _valid_filter_value(data[key]):
+            result[key] = data[key]
+    raw = data.get("max_price_by_currency")
+    if isinstance(raw, dict):
+        currencies = {
+            currency.upper(): value for currency, value in raw.items()
+            if isinstance(currency, str) and CURRENCY_CODE_PATTERN.fullmatch(currency)
+            and _valid_filter_value(value)
+        }
+        if currencies:
+            result["max_price_by_currency"] = currencies
+    return result
+
+
+def apply_filter_overrides() -> None:
+    """Sets MAX_PRICE, MAX_PRICE_BY_CURRENCY and MIN_DISCOUNT_PERCENT from the
+    .env values (ENV_*) and DYNAMIC_STATE["filter_overrides"]."""
+    global MAX_PRICE, MAX_PRICE_BY_CURRENCY, MIN_DISCOUNT_PERCENT
+    overrides = DYNAMIC_STATE.get("filter_overrides") or {}
+    MAX_PRICE = overrides["max_price"] if "max_price" in overrides else ENV_MAX_PRICE
+    MIN_DISCOUNT_PERCENT = (
+        overrides["min_discount_percent"] if "min_discount_percent" in overrides
+        else ENV_MIN_DISCOUNT_PERCENT
+    )
+    by_currency = dict(ENV_MAX_PRICE_BY_CURRENCY)
+    for currency, value in (overrides.get("max_price_by_currency") or {}).items():
+        if value is None:
+            by_currency.pop(currency, None)
+        else:
+            by_currency[currency] = value
+    MAX_PRICE_BY_CURRENCY = by_currency
+
+
+def update_filter_overrides(change) -> None:
+    """change(overrides) edits a copy of the overrides in place; the result is
+    saved in DYNAMIC_STATE and applied."""
+    overrides = sanitize_filter_overrides(DYNAMIC_STATE.get("filter_overrides"))
+    change(overrides)
+    if not overrides.get("max_price_by_currency"):
+        overrides.pop("max_price_by_currency", None)
+    DYNAMIC_STATE["filter_overrides"] = overrides
+    save_dynamic_state(DYNAMIC_STATE)
+    apply_filter_overrides()
 
 
 def initialize_runtime() -> None:
@@ -1243,6 +1374,7 @@ def initialize_runtime() -> None:
     global TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID, TELEGRAM_ENABLED, TELEGRAM_BOT_USERNAME
     global DYNAMIC_STATE, SEARCH_TERMS, SEARCH_ARTICLE_NUMBERS, STORE_IDS
     global NORMALIZED_TERMS, WHOLE_WORD_TERM_PATTERNS, NORMALIZED_EXCLUDE
+    global ENV_MAX_PRICE, ENV_MAX_PRICE_BY_CURRENCY, ENV_MIN_DISCOUNT_PERCENT
 
     # Errors before UI_LANGUAGE is known (e.g. in .env itself) use the default language.
     UI_LANGUAGE = DEFAULT_UI_LANGUAGE
@@ -1256,16 +1388,17 @@ def initialize_runtime() -> None:
 
     # BASE_* only seed the dynamic state on the first run.
     BASE_STORE_IDS = parse_store_ids_setting(ENV.get("STORE_IDS"))
-    BASE_SEARCH_TERMS = parse_list(ENV.get("SEARCH_TERMS"), ["Stall"])
+    BASE_SEARCH_TERMS = parse_search_terms_setting(ENV.get("SEARCH_TERMS"))
     BASE_SEARCH_ARTICLE_NUMBERS = normalize_article_numbers(
         parse_list(ENV.get("SEARCH_ARTICLE_NUMBERS"), [])
     )
 
-    MIN_DISCOUNT_PERCENT = parse_optional_non_negative_number(
+    # Effective filters (with Telegram overrides) are set after DYNAMIC_STATE is loaded.
+    ENV_MIN_DISCOUNT_PERCENT = parse_optional_non_negative_number(
         ENV.get("MIN_DISCOUNT_PERCENT"), "MIN_DISCOUNT_PERCENT", allow_percent=True
     )
-    MAX_PRICE = parse_optional_non_negative_number(ENV.get("MAX_PRICE"), "MAX_PRICE")
-    MAX_PRICE_BY_CURRENCY = parse_max_prices_by_currency(ENV)
+    ENV_MAX_PRICE = parse_optional_non_negative_number(ENV.get("MAX_PRICE"), "MAX_PRICE")
+    ENV_MAX_PRICE_BY_CURRENCY = parse_max_prices_by_currency(ENV)
     KEYWORDS_EXCLUDE = parse_list(ENV.get("KEYWORDS_EXCLUDE"), [])
     MATCH_WHOLE_WORDS = parse_bool(ENV.get("MATCH_WHOLE_WORDS"), False)
 
@@ -1365,8 +1498,8 @@ def initialize_runtime() -> None:
             STORE_IDS = canonical
             DYNAMIC_STATE["store_ids"] = STORE_IDS
             save_dynamic_state(DYNAMIC_STATE)
-    NORMALIZED_TERMS = [normalize_text(t) for t in SEARCH_TERMS]
-    WHOLE_WORD_TERM_PATTERNS = compile_whole_word_patterns(NORMALIZED_TERMS)
+    refresh_normalized_terms()
+    apply_filter_overrides()
     NORMALIZED_EXCLUDE = [normalize_text(t) for t in KEYWORDS_EXCLUDE]
 
 
@@ -1857,12 +1990,41 @@ def learn_store_slugs(store_keys, now=None) -> None:
         log(f"Error writing {STORE_SLUGS_FILE}: {exception_text(exc)}", to_stderr=True)
 
 
+def matching_term_rules(product: dict) -> list:
+    """(limit, currency) of every keyword that occurs in the title + description
+    (see SEARCH_TERM_LIMITS); empty list = no keyword matches."""
+    haystack = normalize_text(f"{product.get('title', '')} {product.get('description', '')}")
+    limits = SEARCH_TERM_LIMITS
+    if len(limits) != len(NORMALIZED_TERMS):
+        limits = [(None, None)] * len(NORMALIZED_TERMS)
+    if MATCH_WHOLE_WORDS:
+        hits = [bool(pattern.search(haystack)) for pattern in WHOLE_WORD_TERM_PATTERNS]
+    else:
+        hits = [term in haystack for term in NORMALIZED_TERMS]
+    return [limit for limit, hit in zip(limits, hits) if hit]
+
+
 def product_matches_text(product: dict) -> bool:
     """Match by keywords (title + description)."""
-    haystack = normalize_text(f"{product.get('title', '')} {product.get('description', '')}")
-    if MATCH_WHOLE_WORDS:
-        return any(pattern.search(haystack) for pattern in WHOLE_WORD_TERM_PATTERNS)
-    return any(term in haystack for term in NORMALIZED_TERMS)
+    return bool(matching_term_rules(product))
+
+
+def product_max_price(currency, term_rules, matched_by_article_number: bool):
+    """Price limit for a product: the most permissive limit of everything that
+    matched it. A keyword with its own limit (in its currency, or in any
+    currency when it has none) uses that limit; an article number and a keyword
+    without one use MAX_PRICE_<CURRENCY>/MAX_PRICE. None = no limit."""
+    general = max_price_for_currency(currency)
+    offer_currency = str(currency).upper() if currency else None
+    candidates = [general] if matched_by_article_number or not term_rules else []
+    for limit, limit_currency in term_rules:
+        if limit is not None and limit_currency in (None, offer_currency):
+            candidates.append(limit)
+        else:
+            candidates.append(general)
+    if any(candidate is None for candidate in candidates):
+        return None
+    return max(candidates)
 
 
 def product_matches_article_number(product: dict) -> bool:
@@ -1939,15 +2101,19 @@ def flatten_matching_offers(content: list) -> list:
     for product in content:
         # An article number is entered deliberately, so KEYWORDS_EXCLUDE (a filter for
         # accidental keyword hits) does not apply to it.
-        if not product_matches_article_number(product):
-            if product_excluded(product) or not product_matches_text(product):
+        matched_by_article_number = product_matches_article_number(product)
+        term_rules = matching_term_rules(product)
+        if not matched_by_article_number:
+            if product_excluded(product) or not term_rules:
                 continue
 
         original_price = product.get("originalPrice")
         article_numbers = product.get("articleNumbers")
         store_id = product.get("storeId")
         country = country_for_api_store_id(store_id)
-        max_price = max_price_for_currency(product.get("currency"))
+        max_price = product_max_price(
+            product.get("currency"), term_rules, matched_by_article_number
+        )
 
         for offer in product.get("offers", []):
             price = offer.get("price")
@@ -3249,15 +3415,9 @@ def format_status_message() -> str:
         lines.append(tr("cmd.status.exclude", terms=escape_html(", ".join(KEYWORDS_EXCLUDE))))
     if MIN_DISCOUNT_PERCENT is not None:
         lines.append(tr("cmd.status.min_discount", percent=MIN_DISCOUNT_PERCENT))
-    if MAX_PRICE is not None:
-        if MAX_PRICE_BY_CURRENCY:
-            lines.append(tr("cmd.status.max_price_other_currencies", price=MAX_PRICE))
-        else:
-            lines.append(tr("cmd.status.max_price", price=MAX_PRICE))
-    for currency, limit in sorted(MAX_PRICE_BY_CURRENCY.items()):
-        lines.append(
-            tr("cmd.status.max_price_currency", currency=escape_html(currency), limit=limit)
-        )
+    lines.extend(_max_price_lines())
+    if DYNAMIC_STATE.get("filter_overrides"):
+        lines.append(tr("cmd.status.filter_overrides"))
     lines.append(tr("cmd.status.run_mode", mode=escape_html(RUN_MODE)))
     if CHECK_HOURS is None:
         lines.append(tr("cmd.status.check_hours_unlimited"))
@@ -3272,6 +3432,119 @@ def format_status_message() -> str:
     lines.append("")
     lines.extend(_format_status_check_lines())
     return "\n".join(lines)
+
+
+def _max_price_lines() -> list:
+    """Price limit lines for /status and /maxprice (empty without limits)."""
+    lines = []
+    if MAX_PRICE is not None:
+        if MAX_PRICE_BY_CURRENCY:
+            lines.append(tr("cmd.status.max_price_other_currencies", price=MAX_PRICE))
+        else:
+            lines.append(tr("cmd.status.max_price", price=MAX_PRICE))
+    for currency, limit in sorted(MAX_PRICE_BY_CURRENCY.items()):
+        lines.append(
+            tr("cmd.status.max_price_currency", currency=escape_html(currency), limit=limit)
+        )
+    return lines
+
+
+# Argument words of /maxprice and /mindiscount (compared after normalize_text()).
+FILTER_OFF_WORDS = {"off", "wyl", "wylacz"}
+FILTER_RESET_WORDS = {"reset", "default", "domyslne"}
+
+
+def parse_command_number(text, allow_percent=False):
+    """Non-negative number from a command argument ('299,99', '30%'), or None."""
+    try:
+        value = _parse_config_number(text, "-", allow_percent=allow_percent)
+    except ConfigError:
+        return None
+    return value if value is not None and value >= 0 else None
+
+
+def handle_max_price_command(arg: str) -> str:
+    """/maxprice [CUR] <price|off|reset>; without an argument shows the limits."""
+    tokens = arg.split()
+    if not tokens:
+        current = "\n".join(_max_price_lines()) or tr("cmd.max_price.none")
+        return current + "\n\n" + tr("cmd.max_price.usage")
+    currency = None
+    if len(tokens) == 2:
+        first_is_currency = (
+            CURRENCY_CODE_PATTERN.fullmatch(tokens[0])
+            and parse_command_number(tokens[0]) is None
+            and normalize_text(tokens[0]) not in FILTER_OFF_WORDS | FILTER_RESET_WORDS
+        )
+        currency, value = (tokens[0], tokens[1]) if first_is_currency else (tokens[1], tokens[0])
+        if not CURRENCY_CODE_PATTERN.fullmatch(currency):
+            return tr("cmd.max_price.invalid", arg=escape_html(arg)) + "\n\n" + tr("cmd.max_price.usage")
+        currency = currency.upper()
+    elif len(tokens) == 1:
+        value = tokens[0]
+    else:
+        return tr("cmd.max_price.invalid", arg=escape_html(arg)) + "\n\n" + tr("cmd.max_price.usage")
+    word = normalize_text(value)
+    if word in FILTER_RESET_WORDS:
+        def change(overrides):
+            if currency is None:
+                overrides.pop("max_price", None)
+                overrides.pop("max_price_by_currency", None)
+            else:
+                (overrides.get("max_price_by_currency") or {}).pop(currency, None)
+        reply = (
+            tr("cmd.max_price.reset") if currency is None
+            else tr("cmd.max_price.reset_currency", currency=currency)
+        )
+    else:
+        number = None if word in FILTER_OFF_WORDS else parse_command_number(value)
+        if number is None and word not in FILTER_OFF_WORDS:
+            return tr("cmd.max_price.invalid", arg=escape_html(arg)) + "\n\n" + tr("cmd.max_price.usage")
+
+        def change(overrides):
+            if currency is None:
+                overrides["max_price"] = number
+            else:
+                overrides.setdefault("max_price_by_currency", {})[currency] = number
+        if currency is None:
+            reply = tr("cmd.max_price.off") if number is None else tr("cmd.max_price.set", price=number)
+        else:
+            reply = (
+                tr("cmd.max_price.off_currency", currency=currency) if number is None
+                else tr("cmd.max_price.set_currency", currency=currency, price=number)
+            )
+    update_filter_overrides(change)
+    current = "\n".join(_max_price_lines()) or tr("cmd.max_price.none")
+    return reply + "\n\n" + current
+
+
+def handle_min_discount_command(arg: str) -> str:
+    """/mindiscount <percent|off|reset>; without an argument shows the value."""
+    value = arg.strip()
+    if not value:
+        current = (
+            tr("cmd.status.min_discount", percent=MIN_DISCOUNT_PERCENT)
+            if MIN_DISCOUNT_PERCENT is not None else tr("cmd.min_discount.none")
+        )
+        return current + "\n\n" + tr("cmd.min_discount.usage")
+    word = normalize_text(value)
+    if word in FILTER_RESET_WORDS:
+        update_filter_overrides(lambda overrides: overrides.pop("min_discount_percent", None))
+        current = (
+            tr("cmd.status.min_discount", percent=MIN_DISCOUNT_PERCENT)
+            if MIN_DISCOUNT_PERCENT is not None else tr("cmd.min_discount.none")
+        )
+        return tr("cmd.min_discount.reset") + "\n\n" + current
+    if word in FILTER_OFF_WORDS:
+        number = None
+    else:
+        number = parse_command_number(value, allow_percent=True)
+        if number is None or number > 100:
+            return tr("cmd.min_discount.invalid", arg=escape_html(value)) + "\n\n" + tr("cmd.min_discount.usage")
+    update_filter_overrides(lambda overrides: overrides.__setitem__("min_discount_percent", number))
+    if number is None:
+        return tr("cmd.min_discount.off")
+    return tr("cmd.min_discount.set", percent=number)
 
 
 def _active_stores_lines() -> list:
@@ -3485,21 +3758,39 @@ def handle_command(cmd: str, arg: str) -> str:
     if cmd in ("/dodaj", "/add"):
         if not arg:
             return tr("cmd.add.missing_arg")
-        safe_arg = escape_html(arg)
-        if normalize_text(arg) in NORMALIZED_TERMS:
-            return tr("cmd.add.already_listed", term=safe_arg)
-        SEARCH_TERMS.append(arg)
+        parsed = parse_search_term(arg)
+        if parsed is None:
+            return tr("cmd.add.invalid_limit", term=escape_html(arg))
+        entry = format_search_term(*parsed)
+        safe_entry = escape_html(entry)
+        norm_text = normalize_text(parsed[0])
+        existing = [
+            i for i, t in enumerate(SEARCH_TERMS) if normalize_text(search_term_text(t)) == norm_text
+        ]
+        if existing:
+            old_entry = SEARCH_TERMS[existing[0]]
+            old_parsed = parse_search_term(old_entry) or (old_entry, None, None)
+            if old_parsed[1:] == parsed[1:]:
+                return tr("cmd.add.already_listed", term=safe_entry)
+            # Same keyword with another (or no) price limit: replace the entry.
+            SEARCH_TERMS[existing[0]] = entry
+        else:
+            SEARCH_TERMS.append(entry)
         refresh_normalized_terms()
         DYNAMIC_STATE["search_terms"] = SEARCH_TERMS
         save_dynamic_state(DYNAMIC_STATE)
-        return tr("cmd.add.added", term=safe_arg, terms=escape_html(", ".join(SEARCH_TERMS)))
+        terms_text = escape_html(", ".join(SEARCH_TERMS))
+        if existing:
+            return tr("cmd.add.updated", term=safe_entry, terms=terms_text)
+        return tr("cmd.add.added", term=safe_entry, terms=terms_text)
 
     if cmd in ("/usun", "/remove"):
         if not arg:
             return tr("cmd.remove.missing_arg")
         safe_arg = escape_html(arg)
-        norm_arg = normalize_text(arg)
-        new_terms = [t for t in SEARCH_TERMS if normalize_text(t) != norm_arg]
+        # The keyword itself decides; its price limit does not have to be given.
+        norm_arg = normalize_text(search_term_text(arg))
+        new_terms = [t for t in SEARCH_TERMS if normalize_text(search_term_text(t)) != norm_arg]
         if len(new_terms) == len(SEARCH_TERMS):
             return tr("cmd.remove.not_listed", term=safe_arg)
         SEARCH_TERMS = new_terms
@@ -3572,6 +3863,12 @@ def handle_command(cmd: str, arg: str) -> str:
         if not STORE_IDS:
             reply += "\n\n" + tr("cmd.remove_store.none_left")
         return reply
+
+    if cmd in ("/maxcena", "/maxprice"):
+        return handle_max_price_command(arg)
+
+    if cmd in ("/minrabat", "/mindiscount"):
+        return handle_min_discount_command(arg)
 
     if cmd in ("/status", "/lista"):
         return format_status_message()
@@ -4480,7 +4777,12 @@ MESSAGES = {
         "check.summary.unknown_error": "unknown error",
         "cmd.add.added": "Added '{term}'. Current list: {terms}",
         "cmd.add.already_listed": "'{term}' is already on the list.",
+        "cmd.add.invalid_limit": (
+            "'{term}' has an invalid price limit. Example: /add sofa&lt;=1500 or /add "
+            "sofa&lt;=80 EUR"
+        ),
         "cmd.add.missing_arg": "Enter a keyword to add, e.g. /add stall",
+        "cmd.add.updated": "Updated '{term}'. Current list: {terms}",
         "cmd.add_store.added": "Added store {name} ({store}) to monitoring.",
         "cmd.add_store.already_active": "{name} ({store}) is already active.",
         "cmd.add_store.circular_offline": (
@@ -4525,19 +4827,42 @@ MESSAGES = {
         "cmd.error": "Error while handling the command: {error}",
         "cmd.help.text": (
             "<b>Commands:</b>\n"
-            "/add &lt;word&gt; - add a keyword\n"
+            "/add &lt;word&gt; - add a keyword; with its own price limit: /add sofa&lt;=1500\n"
             "/remove &lt;word&gt; - remove a keyword\n"
             "/number &lt;no&gt; - add an article number\n"
             "/removenumber &lt;no&gt; - remove an article number\n"
             "/stores [country] [city] - show active and available stores, e.g. /stores de\n"
             "/addstore &lt;ID&gt; - add a store to monitoring (from another country: de:324)\n"
             "/removestore &lt;ID&gt; - remove a store from monitoring\n"
+            "/maxprice [currency] &lt;price&gt; - price limit, e.g. /maxprice 300, /maxprice EUR "
+            "80 (off - disable, reset - as in the settings file)\n"
+            "/mindiscount &lt;percent&gt; - minimum discount (off, reset)\n"
             "/status - show current monitoring and check status\n"
             "/offers - matches from the last check\n"
             "/check - check offers now (at most once every {minutes} min)\n"
             "/help - this list\n"
             "Polish command names (/dodaj, /sklepy, ...) work too."
         ),
+        "cmd.max_price.invalid": "'{arg}' is not a valid price limit.",
+        "cmd.max_price.none": "Max. price: no limit",
+        "cmd.max_price.off": "Max. price disabled.",
+        "cmd.max_price.off_currency": (
+            "Separate {currency} limit removed - {currency} offers use the general max. price."
+        ),
+        "cmd.max_price.reset": "Price limits restored from the settings file.",
+        "cmd.max_price.reset_currency": "{currency} limit restored from the settings file.",
+        "cmd.max_price.set": "Max. price set to {price}.",
+        "cmd.max_price.set_currency": "Max. price {currency} set to {price}.",
+        "cmd.max_price.usage": (
+            "Usage: /maxprice 300, /maxprice EUR 80, /maxprice off, /maxprice EUR off, /maxprice "
+            "reset"
+        ),
+        "cmd.min_discount.invalid": "'{arg}' is not a valid discount (0-100).",
+        "cmd.min_discount.none": "Min. discount: none",
+        "cmd.min_discount.off": "Min. discount disabled.",
+        "cmd.min_discount.reset": "Min. discount restored from the settings file.",
+        "cmd.min_discount.set": "Min. discount set to {percent}%.",
+        "cmd.min_discount.usage": "Usage: /mindiscount 30, /mindiscount off, /mindiscount reset",
         "cmd.number.added": "Added number '{number}'. Current list: {numbers}",
         "cmd.number.already_listed": "Number '{number}' is already on the list.",
         "cmd.number.missing_arg": "Enter an article number, e.g. /number 90557419",
@@ -4564,7 +4889,9 @@ MESSAGES = {
         "cmd.remove.missing_arg": "Enter a keyword to remove, e.g. /remove stall",
         "cmd.remove.not_listed": "'{term}' was not on the list.",
         "cmd.remove.removed": "Removed '{term}'. Current list: {terms}",
-        "cmd.remove_number.missing_arg": "Enter an article number to remove, e.g. /removenumber 90557419",
+        "cmd.remove_number.missing_arg": (
+            "Enter an article number to remove, e.g. /removenumber 90557419"
+        ),
         "cmd.remove_number.not_listed": "Number '{number}' was not on the list.",
         "cmd.remove_number.removed": "Removed number '{number}'. Current list: {numbers}",
         "cmd.remove_store.missing_arg": "Enter a store ID to remove, e.g. /removestore 294",
@@ -4582,6 +4909,10 @@ MESSAGES = {
         "cmd.status.check_hours_open": "open now",
         "cmd.status.check_hours_unlimited": "Check window (CHECK_HOURS): no restrictions",
         "cmd.status.exclude": "Blacklist: {terms}",
+        "cmd.status.filter_overrides": (
+            "Price/discount filters changed from Telegram (/maxprice reset and /mindiscount "
+            "reset restore the settings file)."
+        ),
         "cmd.status.header": "<b>Current monitoring:</b>",
         "cmd.status.keywords": "Keywords: {terms}",
         "cmd.status.last_success": "Last successful check: {time}",
@@ -4601,7 +4932,9 @@ MESSAGES = {
         "cmd.status.stores_header": "Active stores:",
         "cmd.stores.active_header": "<b>Active stores:</b>",
         "cmd.stores.all_header": "<b>All available stores:</b>",
-        "cmd.stores.country_list": "<b>Stores ({country_code}):</b> list from ikea.com - /stores {country}",
+        "cmd.stores.country_list": (
+            "<b>Stores ({country_code}):</b> list from ikea.com - /stores {country}"
+        ),
         "cmd.stores.full_list": "Full list from ikea.com (including new stores): /stores {country}",
         "cmd.stores.none_active": "(none - monitoring will not fetch any offers)",
         "cmd.stores.other_countries_hint": (
@@ -4626,7 +4959,9 @@ MESSAGES = {
             "Invalid COUNTRY_LANGUAGES in {path}: '{value}'. Expected comma-separated "
             "country:language entries, e.g. ch:fr,be:fr."
         ),
-        "config.env_permissions_too_broad": "Permissions of {path} are too broad: {permissions}. Set chmod 600.",
+        "config.env_permissions_too_broad": (
+            "Permissions of {path} are too broad: {permissions}. Set chmod 600."
+        ),
         "config.env_unclosed_quote": "Unclosed quote in {path}, line {line} (key {setting}).",
         "config.env_unexpected_after_quote": (
             "Unexpected characters after the closing quote in {path}, line {line} (key "
@@ -4649,7 +4984,13 @@ MESSAGES = {
         "config.number_not_positive": (
             "Invalid {setting} in {path}: '{value}' - the value must be greater than zero."
         ),
-        "config.run_mode_invalid": "Invalid RUN_MODE in {path}: '{value}'. Allowed values: cron, daemon.",
+        "config.run_mode_invalid": (
+            "Invalid RUN_MODE in {path}: '{value}'. Allowed values: cron, daemon."
+        ),
+        "config.search_term_invalid": (
+            "Invalid SEARCH_TERMS in {path}: '{value}' - expected a keyword, optionally with a "
+            "price limit, e.g. sofa<=1500 or sofa<=80 EUR (in .env use a dot for decimals)."
+        ),
         "config.smtp_fields_missing": (
             "SMTP_MODE='{mode}' requires the following fields in {path}: {fields}. If you do not "
             "want to use e-mail, set SMTP_MODE=disabled and configure a complete Telegram setup "
@@ -4671,7 +5012,9 @@ MESSAGES = {
             "expected <number>:<letters, digits, _ and ->, e.g. 123456789:AAH-abc_def. Check "
             "spaces, quotes and comments on that line."
         ),
-        "config.ui_language_invalid": "Invalid UI_LANGUAGE in {path}: '{value}'. Allowed values: {allowed}.",
+        "config.ui_language_invalid": (
+            "Invalid UI_LANGUAGE in {path}: '{value}'. Allowed values: {allowed}."
+        ),
         "health.alert.email_subject": "IKEA Okazje: monitor is not working correctly",
         "health.alert.message": (
             "The IKEA monitor cannot check offers correctly.\n"
@@ -4770,8 +5113,8 @@ MESSAGES = {
             "idą osobno). Lista: /oferty"
         ),
         "check.summary.checked.many": (
-            "Sprawdzono: {n} dopasowań, nowych: {new_offers} (powiadomienia o nowych ofertach idą "
-            "osobno). Lista: /oferty"
+            "Sprawdzono: {n} dopasowań, nowych: {new_offers} (powiadomienia o nowych ofertach "
+            "idą osobno). Lista: /oferty"
         ),
         "check.summary.checked.one": (
             "Sprawdzono: {n} dopasowanie, nowych: {new_offers} (powiadomienia o nowych ofertach "
@@ -4783,12 +5126,19 @@ MESSAGES = {
         "check.summary.first_run": (
             "Pierwsze sprawdzenie: obecne oferty zapisano jako znane, bez powiadomień."
         ),
-        "check.summary.partial_delivery": "Część powiadomień nie została wysłana - szczegóły w logach.",
+        "check.summary.partial_delivery": (
+            "Część powiadomień nie została wysłana - szczegóły w logach."
+        ),
         "check.summary.skipped": "Sprawdzenie pominięte: {reason}.",
         "check.summary.unknown_error": "nieznany błąd",
         "cmd.add.added": "Dodano '{term}'. Aktualna lista: {terms}",
         "cmd.add.already_listed": "'{term}' już jest na liście.",
+        "cmd.add.invalid_limit": (
+            "'{term}' ma nieprawidłowy limit ceny. Przykład: /dodaj sofa&lt;=1500 albo /dodaj "
+            "sofa&lt;=80 EUR"
+        ),
         "cmd.add.missing_arg": "Podaj słowo do dodania, np. /dodaj stall",
+        "cmd.add.updated": "Zmieniono '{term}'. Aktualna lista: {terms}",
         "cmd.add_store.added": "Dodano sklep {name} ({store}) do monitoringu.",
         "cmd.add_store.already_active": "{name} ({store}) już jest aktywny.",
         "cmd.add_store.circular_offline": (
@@ -4827,33 +5177,63 @@ MESSAGES = {
             "... i jeszcze {count} - zawęź listę, np. /sklepy {country} &lt;miasto&gt;"
         ),
         "cmd.country_stores.no_match": "(brak pasujących sklepów)",
-        "cmd.country_stores.stale": "Uwaga: lista może być nieaktualna (nie udało się jej odświeżyć).",
+        "cmd.country_stores.stale": (
+            "Uwaga: lista może być nieaktualna (nie udało się jej odświeżyć)."
+        ),
         "cmd.country_stores.title": "<b>Sklepy IKEA ({country_code}):</b>",
         "cmd.country_stores.title_phrase": "<b>Sklepy IKEA ({country_code}), fraza '{phrase}':</b>",
         "cmd.error": "Błąd przy obsłudze komendy: {error}",
         "cmd.help.text": (
             "<b>Komendy:</b>\n"
-            "/dodaj &lt;słowo&gt; - dodaj słowo kluczowe\n"
+            "/dodaj &lt;słowo&gt; - dodaj słowo kluczowe; z własnym limitem ceny: /dodaj "
+            "sofa&lt;=1500\n"
             "/usun &lt;słowo&gt; - usuń słowo kluczowe\n"
             "/numer &lt;nr&gt; - dodaj numer artykułu\n"
             "/usunnumer &lt;nr&gt; - usuń numer artykułu\n"
             "/sklepy [kraj] [miasto] - pokaż aktywne i dostępne sklepy, np. /sklepy de\n"
             "/dodajsklep &lt;ID&gt; - dodaj sklep do monitoringu (z innego kraju: de:324)\n"
             "/usunsklep &lt;ID&gt; - usuń sklep z monitoringu\n"
+            "/maxcena [waluta] &lt;cena&gt; - limit ceny, np. /maxcena 300, /maxcena EUR 80 "
+            "(wyłącz - bez limitu, reset - jak w pliku ustawień)\n"
+            "/minrabat &lt;procent&gt; - minimalny rabat (wyłącz, reset)\n"
             "/status - pokaż aktualny monitoring i stan sprawdzania\n"
             "/oferty - dopasowania z ostatniego sprawdzenia\n"
             "/sprawdz - sprawdź oferty teraz (najczęściej co {minutes} min)\n"
             "/pomoc - ta lista\n"
             "Działają też angielskie nazwy komend (/add, /stores, ...)."
         ),
+        "cmd.max_price.invalid": "'{arg}' to nieprawidłowy limit ceny.",
+        "cmd.max_price.none": "Maks. cena: bez limitu",
+        "cmd.max_price.off": "Limit ceny wyłączony.",
+        "cmd.max_price.off_currency": (
+            "Usunięto osobny limit {currency} - oferty w {currency} mają ogólny limit ceny."
+        ),
+        "cmd.max_price.reset": "Limity ceny przywrócone z pliku ustawień.",
+        "cmd.max_price.reset_currency": "Limit {currency} przywrócony z pliku ustawień.",
+        "cmd.max_price.set": "Maks. cena ustawiona na {price}.",
+        "cmd.max_price.set_currency": "Maks. cena {currency} ustawiona na {price}.",
+        "cmd.max_price.usage": (
+            "Użycie: /maxcena 300, /maxcena EUR 80, /maxcena wyłącz, /maxcena EUR wyłącz, "
+            "/maxcena reset"
+        ),
+        "cmd.min_discount.invalid": "'{arg}' to nieprawidłowy rabat (0-100).",
+        "cmd.min_discount.none": "Min. rabat: brak",
+        "cmd.min_discount.off": "Minimalny rabat wyłączony.",
+        "cmd.min_discount.reset": "Minimalny rabat przywrócony z pliku ustawień.",
+        "cmd.min_discount.set": "Min. rabat ustawiony na {percent}%.",
+        "cmd.min_discount.usage": "Użycie: /minrabat 30, /minrabat wyłącz, /minrabat reset",
         "cmd.number.added": "Dodano numer '{number}'. Aktualna lista: {numbers}",
         "cmd.number.already_listed": "Numer '{number}' już jest na liście.",
         "cmd.number.missing_arg": "Podaj numer artykułu, np. /numer 90557419",
-        "cmd.number.no_digits": "'{number}' nie zawiera żadnej cyfry - podaj poprawny numer artykułu.",
+        "cmd.number.no_digits": (
+            "'{number}' nie zawiera żadnej cyfry - podaj poprawny numer artykułu."
+        ),
         "cmd.offers.group_items": "Sztuk: {count} - {links}",
         "cmd.offers.group_items_more": "Sztuk: {count} - {links} i jeszcze {more}",
         "cmd.offers.header": "<b>Dopasowania z ostatniego sprawdzenia</b> ({time})",
-        "cmd.offers.incomplete_stores": "Uwaga: brak danych ze sklepów: {stores} - ich ofert może tu brakować.",
+        "cmd.offers.incomplete_stores": (
+            "Uwaga: brak danych ze sklepów: {stores} - ich ofert może tu brakować."
+        ),
         "cmd.offers.item_no_number": "oferta bez numeru",
         "cmd.offers.item_number": "oferta {number}",
         "cmd.offers.list_note": "Lista wg słów kluczowych i numerów z chwili tego sprawdzenia.",
@@ -4871,7 +5251,9 @@ MESSAGES = {
         "cmd.remove.missing_arg": "Podaj słowo do usunięcia, np. /usun stall",
         "cmd.remove.not_listed": "'{term}' nie było na liście.",
         "cmd.remove.removed": "Usunięto '{term}'. Aktualna lista: {terms}",
-        "cmd.remove_number.missing_arg": "Podaj numer artykułu do usunięcia, np. /usunnumer 90557419",
+        "cmd.remove_number.missing_arg": (
+            "Podaj numer artykułu do usunięcia, np. /usunnumer 90557419"
+        ),
         "cmd.remove_number.not_listed": "Numeru '{number}' nie było na liście.",
         "cmd.remove_number.removed": "Usunięto numer '{number}'. Aktualna lista: {numbers}",
         "cmd.remove_store.missing_arg": "Podaj ID sklepu do usunięcia, np. /usunsklep 294",
@@ -4889,6 +5271,10 @@ MESSAGES = {
         "cmd.status.check_hours_open": "teraz otwarte",
         "cmd.status.check_hours_unlimited": "Okno sprawdzania (CHECK_HOURS): bez ograniczeń",
         "cmd.status.exclude": "Czarna lista: {terms}",
+        "cmd.status.filter_overrides": (
+            "Filtry ceny/rabatu zmienione z Telegrama (/maxcena reset i /minrabat reset "
+            "przywracają plik ustawień)."
+        ),
         "cmd.status.header": "<b>Aktualny monitoring:</b>",
         "cmd.status.keywords": "Słowa kluczowe: {terms}",
         "cmd.status.last_success": "Ostatnie udane sprawdzenie: {time}",
@@ -4896,9 +5282,13 @@ MESSAGES = {
         "cmd.status.match_mode": "Dopasowanie słów: {mode}",
         "cmd.status.match_mode_substring": "fragment tekstu",
         "cmd.status.match_mode_whole_words": "całe słowa (MATCH_WHOLE_WORDS)",
-        "cmd.status.matches": "Dopasowania w ostatnim sprawdzeniu ({time}): {count} - lista: /oferty",
+        "cmd.status.matches": (
+            "Dopasowania w ostatnim sprawdzeniu ({time}): {count} - lista: /oferty"
+        ),
         "cmd.status.matches_no_data": "Dopasowania w ostatnim sprawdzeniu: brak danych",
-        "cmd.status.matches_unreadable": "Dopasowania w ostatnim sprawdzeniu: brak danych (plik nieczytelny)",
+        "cmd.status.matches_unreadable": (
+            "Dopasowania w ostatnim sprawdzeniu: brak danych (plik nieczytelny)"
+        ),
         "cmd.status.max_price": "Maks. cena: {price}",
         "cmd.status.max_price_currency": "Maks. cena {currency}: {limit}",
         "cmd.status.max_price_other_currencies": "Maks. cena (pozostałe waluty): {price}",
@@ -4908,7 +5298,9 @@ MESSAGES = {
         "cmd.status.stores_header": "Aktywne sklepy:",
         "cmd.stores.active_header": "<b>Aktywne sklepy:</b>",
         "cmd.stores.all_header": "<b>Wszystkie dostępne sklepy:</b>",
-        "cmd.stores.country_list": "<b>Sklepy ({country_code}):</b> lista z ikea.com - /sklepy {country}",
+        "cmd.stores.country_list": (
+            "<b>Sklepy ({country_code}):</b> lista z ikea.com - /sklepy {country}"
+        ),
         "cmd.stores.full_list": "Pełna lista z ikea.com (także nowe sklepy): /sklepy {country}",
         "cmd.stores.none_active": "(brak - monitoring nie pobierze żadnych ofert)",
         "cmd.stores.other_countries_hint": (
@@ -4935,7 +5327,9 @@ MESSAGES = {
         "config.env_permissions_too_broad": (
             "Zbyt szerokie uprawnienia pliku {path}: {permissions}. Ustaw chmod 600."
         ),
-        "config.env_unclosed_quote": "Niezamknięty cudzysłów w {path}, linia {line} (klucz {setting}).",
+        "config.env_unclosed_quote": (
+            "Niezamknięty cudzysłów w {path}, linia {line} (klucz {setting})."
+        ),
         "config.env_unexpected_after_quote": (
             "Nieoczekiwane znaki po cudzysłowie zamykającym w {path}, linia {line} (klucz "
             "{setting}). Dozwolony jest tylko komentarz zaczynający się od '#'."
@@ -4962,6 +5356,10 @@ MESSAGES = {
         ),
         "config.run_mode_invalid": (
             "Nieprawidłowe RUN_MODE w {path}: '{value}'. Dozwolone wartości: cron, daemon."
+        ),
+        "config.search_term_invalid": (
+            "Nieprawidłowe SEARCH_TERMS w {path}: '{value}' - oczekiwane słowo, opcjonalnie z "
+            "limitem ceny, np. sofa<=1500 albo sofa<=80 EUR (w .env część dziesiętna po kropce)."
         ),
         "config.smtp_fields_missing": (
             "SMTP_MODE='{mode}' wymaga uzupełnienia w {path} następujących pól: {fields}. Jeśli "
