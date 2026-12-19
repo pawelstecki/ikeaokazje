@@ -1,4 +1,4 @@
-name: Testy
+name: Tests
 
 on:
   push:
@@ -17,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # curl_cffi 0.17 wymaga Pythona >= 3.10.
+        # curl_cffi 0.17 requires Python >= 3.10.
         python-version: ["3.10", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
@@ -28,8 +28,8 @@ jobs:
           cache: pip
           cache-dependency-path: requirements.txt
 
-      - name: Instalacja zaleznosci
+      - name: Install dependencies
         run: python -m pip install -r requirements.txt
 
-      - name: Testy
+      - name: Run tests
         run: python -m unittest tests/test_ikea_okazje.py
