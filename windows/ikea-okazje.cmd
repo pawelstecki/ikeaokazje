@@ -1,15 +1,15 @@
 @echo off
-rem Jedno uruchomienie ikea_okazje.py pod Windows (Harmonogram zadan).
-rem Opis w docs/zaawansowane.md, sekcja "Windows: Harmonogram zadan".
+rem A single run of ikea_okazje.py on Windows (Task Scheduler).
+rem Described in docs/advanced.md, section "Windows: Task Scheduler or WSL".
 rem
-rem Harmonogram zadan nie zapisuje wyjscia programu, wiec ten plik dopisuje
-rem stdout i stderr do logu. Kod wyjscia skryptu (0, 1, 2, 78) trafia do
-rem kolumny "Wynik ostatniego uruchomienia" (78 = 0x4E, blad konfiguracji).
+rem Task Scheduler does not save program output, so this file appends
+rem stdout and stderr to a log. The script's exit code (0, 1, 2, 78) goes to
+rem the "Last Run Result" column (78 = 0x4E, configuration error).
 rem
-rem Zmienne do nadpisania (opcjonalnie, w ustawieniach zadania albo systemu):
-rem   IKEA_OKAZJE_PYTHON - sciezka do python.exe; domyslnie .venv z repo,
-rem                        a bez niego launcher "py -3"
-rem   IKEA_OKAZJE_LOG    - plik logu; domyslnie %USERPROFILE%\ikea_okazje.log
+rem Variables you can override (optional, in the task or system settings):
+rem   IKEA_OKAZJE_PYTHON - path to python.exe; default: .venv in the repo,
+rem                        and without it the "py -3" launcher
+rem   IKEA_OKAZJE_LOG    - log file; default: %USERPROFILE%\ikea_okazje.log
 
 setlocal
 set "REPO_DIR=%~dp0.."

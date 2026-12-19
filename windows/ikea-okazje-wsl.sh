@@ -1,13 +1,13 @@
 #!/bin/sh
-# Jedno uruchomienie ikea_okazje.py w WSL, wywolywane z Harmonogramu zadan
-# Windows przez wsl.exe (docs/zaawansowane.md, sekcja "WSL"). Uzywa tej
-# samej blokady flock co cron i systemd, a stdout i stderr dopisuje do logu.
+# A single run of ikea_okazje.py in WSL, called from the Windows Task
+# Scheduler via wsl.exe (docs/advanced.md, section "WSL"). Uses the same
+# flock lock as cron and systemd, and appends stdout and stderr to a log.
 #
-# Zmienne do nadpisania (opcjonalnie):
-#   IKEA_OKAZJE_PYTHON - interpreter; domyslnie .venv z repo, a bez niego
-#                        /usr/bin/python3
-#   IKEA_OKAZJE_LOCK   - plik blokady; domyslnie ~/.ikea_okazje.lock
-#   IKEA_OKAZJE_LOG    - plik logu; domyslnie ~/ikea_okazje.log
+# Variables you can override (optional):
+#   IKEA_OKAZJE_PYTHON - interpreter; default: .venv in the repo, and
+#                        without it /usr/bin/python3
+#   IKEA_OKAZJE_LOCK   - lock file; default: ~/.ikea_okazje.lock
+#   IKEA_OKAZJE_LOG    - log file; default: ~/ikea_okazje.log
 set -eu
 
 REPO_DIR=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)

@@ -1,34 +1,36 @@
 [Unit]
-Description=IKEA Okazje na Okraglo - monitor (daemon)
+Description=IKEA Circular hub (Okazje na okraglo) monitor (daemon)
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-User=TWOJ_UZYTKOWNIK
-WorkingDirectory=/home/TWOJ_UZYTKOWNIK
-# RUN_MODE=daemon ustaw w ~/.config/ikea-okazje.env, NIE tutaj -
-# Environment=RUN_MODE nic nie zmieni, skrypt czyta RUN_MODE tylko z .env.
+User=YOUR_USER
+WorkingDirectory=/home/YOUR_USER
+# Set RUN_MODE=daemon in ~/.config/ikea-okazje.env, NOT here -
+# Environment=RUN_MODE changes nothing, the script reads RUN_MODE only from .env.
 Environment=PYTHONUNBUFFERED=1
-# Ten sam plik blokady co w cronie i przy recznym uruchomieniu (docs/zaawansowane.md).
-# Gdy blokada jest zajeta, flock -n od razu wychodzi z kodem 75 (-E 75),
-# a RestartPreventExitStatus nie restartuje wtedy uslugi - dziala juz
-# inna kopia. Kod 78 to blad konfiguracji (.env): usluga konczy sie jako
-# "failed" zamiast restartu co 15 s - popraw .env i zrob systemctl restart.
-# Inne kody bledow sa restartowane (Restart=on-failure).
-ExecStart=/usr/bin/flock -n -E 75 /home/TWOJ_UZYTKOWNIK/.ikea_okazje.lock /usr/bin/python3 /home/TWOJ_UZYTKOWNIK/ikeaokazje/ikea_okazje.py
+# The same lock file as in cron and for manual runs (docs/advanced.md,
+# section "Running: cron or systemd (never both)").
+# When the lock is taken, flock -n exits right away with code 75 (-E 75),
+# and RestartPreventExitStatus then does not restart the service - another
+# copy is already running. Code 78 is a configuration error (.env): the
+# service ends as "failed" instead of restarting every 15 s - fix .env and
+# run systemctl restart.
+# Other error codes are restarted (Restart=on-failure).
+ExecStart=/usr/bin/flock -n -E 75 /home/YOUR_USER/.ikea_okazje.lock /usr/bin/python3 /home/YOUR_USER/ikeaokazje/ikea_okazje.py
 Restart=on-failure
 RestartSec=15
 RestartPreventExitStatus=75 78
-# Po SIGTERM daemon czeka na koniec biezacego zapytania long pollingu (do
-# TELEGRAM_LONG_POLL_SECONDS, przy maksimum ok. 65 s) albo trwajacego
-# sprawdzania IKEA - przy ponowieniach i timeoutach nawet kilka minut.
-# Po TimeoutStopSec systemd zabija proces (SIGKILL); pliki stanu sa
-# zapisywane atomowo, wiec zostaja poprawne.
+# After SIGTERM the daemon waits for the current long polling request to end
+# (up to TELEGRAM_LONG_POLL_SECONDS, about 65 s at the maximum) or for the
+# ongoing IKEA check - with retries and timeouts even several minutes.
+# After TimeoutStopSec systemd kills the process (SIGKILL); state files are
+# written atomically, so they stay valid.
 TimeoutStopSec=180
 
-# Utwardzenie: skrypt pisze tylko w katalogu domowym uzytkownika i laczy
-# sie z siecia (IKEA, Telegram, SMTP), wiec bez ProtectHome/PrivateNetwork.
+# Hardening: the script writes only in the user's home directory and
+# connects to the network (IKEA, Telegram, SMTP), hence no ProtectHome/PrivateNetwork.
 NoNewPrivileges=true
 PrivateTmp=true
 ProtectSystem=full

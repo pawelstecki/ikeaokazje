@@ -27,6 +27,8 @@ _TEST_HOME = tempfile.mkdtemp(prefix="ikea_okazje_test_home_")
 os.environ["HOME"] = _TEST_HOME
 os.makedirs(os.path.join(_TEST_HOME, ".config"), exist_ok=True)
 with open(os.path.join(_TEST_HOME, ".config", "ikea-okazje.env"), "w", encoding="utf-8") as _f:
+    # UI_LANGUAGE=pl: wiekszosc testow sprawdza polskie teksty; angielskie
+    # (domyslne) sprawdzaja testy TestUiLanguage.
     # SMTP_MODE=exim nie wymaga zadnych sekretow (SMTP_USER/PASS), ale
     # wymaga jawnego EMAIL_TO (patrz validate_notification_config()).
     # HEALTH_ALERT_AFTER_CYCLES=0: licznik nieudanych cykli w bloku
@@ -35,7 +37,7 @@ with open(os.path.join(_TEST_HOME, ".config", "ikea-okazje.env"), "w", encoding=
     # alertu (TestHealthAlert) ustawiaja prog jawnie.
     _f.write(
         "SMTP_MODE=exim\nEMAIL_TO=test@example.com\nSTORE_IDS=294\n"
-        "HEALTH_ALERT_AFTER_CYCLES=0\n"
+        "HEALTH_ALERT_AFTER_CYCLES=0\nUI_LANGUAGE=pl\n"
     )
 os.chmod(os.path.join(_TEST_HOME, ".config", "ikea-okazje.env"), 0o600)
 
@@ -77,7 +79,7 @@ class _OfflineSession:
 mock.patch.object(ik.requests, "Session", _OfflineSession).start()
 
 
-def _make_isolated_home(env_file_contents=None):
+def _make_isolated_home(env_file_contents=None, ui_language="pl"):
     """Tworzy nowy, izolowany katalog HOME (osobny od _TEST_HOME powyzej),
     opcjonalnie z plikiem ~/.config/ikea-okazje.env. Gdy env_file_contents
     jest None, katalog .config nawet nie jest tworzony - do testowania
@@ -89,6 +91,11 @@ def _make_isolated_home(env_file_contents=None):
         config_path = os.path.join(config_dir, "ikea-okazje.env")
         with open(config_path, "w", encoding="utf-8") as f:
             f.write(env_file_contents)
+            # Na koncu, zeby nie przesuwac numerow linii w testach bledow .env.
+            if ui_language and "UI_LANGUAGE" not in env_file_contents:
+                if env_file_contents and not env_file_contents.endswith("\n"):
+                    f.write("\n")
+                f.write(f"UI_LANGUAGE={ui_language}\n")
         os.chmod(config_path, 0o600)
     return tmp_home
 
@@ -462,7 +469,7 @@ class TestMainLifecycle(unittest.TestCase):
         cycle.assert_not_called()
         daemon.assert_not_called()
         messages = " ".join(call.args[0] for call in mock_log.call_args_list)
-        self.assertIn("Blad konfiguracji", messages)
+        self.assertIn("Configuration error", messages)
         self.assertIn("RUN_MODE", messages)
         self.assertTrue(all(call.kwargs.get("to_stderr") for call in mock_log.call_args_list))
 
@@ -526,7 +533,7 @@ class TestCronRespectsPersistedBackoff(unittest.TestCase):
         self.assertIn(
             ik.datetime.fromtimestamp(deadline).strftime("%Y-%m-%d %H:%M:%S"), message
         )
-        self.assertRegex(message, r"jeszcze 1(19\d|200)s")
+        self.assertRegex(message, r"\(1(19\d|200)s left\)")
 
     def test_cron_handles_telegram_commands_before_backoff_skip(self):
         self._set_backoff(1200)
@@ -1145,9 +1152,9 @@ class TestEnvFileParser(unittest.TestCase):
             (("SMTP_PASS", 2), ("TELEGRAM_BOT_TOKEN", 3), ("SMTP_USER", 4)),
         ):
             message = call.args[0]
-            self.assertIn(f"klucz {key}", message)
-            self.assertIn(f"linia {line}", message)
-            self.assertIn("cudzyslowie", message)
+            self.assertIn(f"key {key}", message)
+            self.assertIn(f"line {line}", message)
+            self.assertIn("quotes", message)
             self.assertTrue(call.kwargs.get("to_stderr"))
             for secret in ("tajne1", "tajne2", "tokenA", "tokenB", "login@example.com", "konto"):
                 self.assertNotIn(secret, message)
@@ -1419,14 +1426,14 @@ class TestConfigValidationAtStartup(unittest.TestCase):
             "RUN_MODE": self.BASE_ENV + "RUN_MODE=systemd\n",
             "CHECK_INTERVAL_SECONDS": self.BASE_ENV + "CHECK_INTERVAL_SECONDS=-60\n",
             "MAX_PRICE": self.BASE_ENV + "MAX_PRICE=trzysta\n",
-            "linia 3": "SMTP_MODE=gmail\nSMTP_USER=ja@example.com\nSMTP_PASS='tajne-haslo-123\"\n",
+            "line 3": "SMTP_MODE=gmail\nSMTP_USER=ja@example.com\nSMTP_PASS='tajne-haslo-123\"\n",
             "SMTP_MODE": "SMTP_MODE=smtp\n",
         }
         for expected, env_contents in cases.items():
             with self.subTest(expected=expected):
                 result = _run_script(_make_isolated_home(env_contents))
                 self.assertEqual(result.returncode, ik.EXIT_CONFIG_ERROR, msg=result.stderr)
-                self.assertIn("Blad konfiguracji", result.stderr)
+                self.assertIn("Configuration error", result.stderr)
                 self.assertIn(expected, result.stderr)
                 self.assertIn("78", result.stderr)
                 self.assertNotIn("Traceback", result.stderr)
@@ -1506,7 +1513,7 @@ print('OK')
             "SMTP_MODE=gmail\nSMTP_USER=ja@example.com\nSMTP_PASS='tajne-haslo-123\n"
         )
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("linia 3", result.stderr)
+        self.assertIn("line 3", result.stderr)
         self.assertNotIn("tajne-haslo-123", result.stderr)
         self.assertNotIn("tajne-haslo-123", result.stdout)
 
@@ -1619,7 +1626,7 @@ class TestTelegramCommandHtmlSafety(unittest.TestCase):
         ik.handle_command("/dodaj", "<b>stall</b>")
         reply = ik.handle_command("/dodaj", "<b>stall</b>")
         self.assertNotIn("<b>stall</b>", reply)
-        self.assertIn("juz jest na liscie", reply)
+        self.assertIn("już jest na liście", reply)
 
     def test_usun_unknown_term_is_escaped(self):
         reply = ik.handle_command("/usun", "<i>brak</i>")
@@ -1753,7 +1760,7 @@ class TestArticleNumberTelegramCommands(unittest.TestCase):
         ik.handle_command("/numer", "905.574.19")
         reply = ik.handle_command("/numer", "905 574 19")
         self.assertEqual(ik.SEARCH_ARTICLE_NUMBERS.count("90557419"), 1)
-        self.assertIn("juz jest na liscie", reply)
+        self.assertIn("już jest na liście", reply)
 
     def test_remove_number_given_with_separators(self):
         ik.handle_command("/numer", "90557419")
@@ -2105,7 +2112,7 @@ class TestHttpSession(unittest.TestCase):
         with mock.patch.object(ik, "CURRENT_HTTP_SESSION", None):
             with self.assertRaises(RuntimeError) as ctx:
                 ik.fetch_page_with_retry("294", 0)
-        self.assertIn("sesji HTTP", str(ctx.exception))
+        self.assertIn("No HTTP session", str(ctx.exception))
 
     def test_fetch_page_blocking_status_is_not_retried(self):
         for status in (403, 429):
@@ -3035,7 +3042,7 @@ class TestCronModeTwoCycleConfirmationAcrossInvocations(unittest.TestCase):
         second = _run_python_code(code, home_dir)
         self.assertEqual(second.returncode, 0, msg=second.stderr)
         self.assertIn("OK", second.stdout)
-        self.assertIn("pomijam sprawdzanie ofert", second.stdout)
+        self.assertIn("skipping the offer check", second.stdout)
 
         with open(dynamic_state_path, "r", encoding="utf-8") as f:
             state_after_second = json.load(f)
@@ -3478,7 +3485,7 @@ class TestDaemonRespectsPersistedBackoff(unittest.TestCase):
 
         mock_cycle.assert_not_called()
         messages = " ".join(str(call.args[0]) for call in mock_log.call_args_list)
-        self.assertIn("restarcie", messages.lower())
+        self.assertIn("after restart", messages.lower())
 
     def test_run_daemon_checks_immediately_when_persisted_deadline_in_past(self):
         # next_allowed_check_at juz dawno minal - run_daemon() powinien
@@ -3702,7 +3709,7 @@ class TestTelegramGroupedFormatting(unittest.TestCase):
         offers = [_make_offer()]
         groups = ik.group_offers_for_notification(offers)
         formatted = "\n".join(ik.split_telegram_messages(groups))
-        self.assertNotIn("nowych sztuk", formatted)
+        self.assertNotIn("sztuk", formatted)
 
     def test_multi_item_group_has_count_label(self):
         offers = [
@@ -3712,7 +3719,7 @@ class TestTelegramGroupedFormatting(unittest.TestCase):
         ]
         groups = ik.group_offers_for_notification(offers)
         formatted = "\n".join(ik.split_telegram_messages(groups))
-        self.assertIn("3 nowych sztuk:", formatted)
+        self.assertIn("3 nowe sztuki:", formatted)
 
     def test_item_with_link_has_rezerwuj_anchor(self):
         offers = [_make_offer(reservation_link="http://link")]
@@ -4033,13 +4040,13 @@ class TestEmailGroupedFormat(unittest.TestCase):
         group = ik.group_offers_for_notification([_make_offer(offer_number="123")])[0]
         html = ik.format_offer_group_email(group)
         self.assertIn("123", html)
-        self.assertNotIn("sztuk(i):", html)
+        self.assertNotIn("sztuk", html)
 
     def test_grouped_offers_email_format(self):
         offers = [_make_offer(offer_number=str(i)) for i in range(4)]
         group = ik.group_offers_for_notification(offers)[0]
         html = ik.format_offer_group_email(group)
-        self.assertIn("4 sztuk(i):", html)
+        self.assertIn("4 sztuki:", html)
         for i in range(4):
             self.assertIn(str(i), html)
 
@@ -5047,7 +5054,7 @@ class TestHealthAlert(unittest.TestCase):
         result = self._run(_fetch_all_blocked)
         self.assertEqual(result, 1)
         self.assertEqual(ik.get_health_state(), preset)
-        self.assertNotIn(ik.HEALTH_ALERT_EMAIL_SUBJECT, self._health_subjects())
+        self.assertNotIn(ik.health_alert_email_subject(), self._health_subjects())
 
     # --- klasyfikacja: HEALTHY ---
 
@@ -5121,7 +5128,7 @@ class TestHealthAlert(unittest.TestCase):
         self.assertEqual(result, 1)
         health = ik.get_health_state()
         self.assertEqual(health["consecutive_failed_cycles"], 1)
-        self.assertIn("blad zapytania do API", health["last_error"])
+        self.assertIn("błąd zapytania do API", health["last_error"])
 
     def test_unhealthy_on_corrupted_seen_state(self):
         with open(ik.STATE_FILE, "w", encoding="utf-8") as f:
@@ -5172,7 +5179,7 @@ class TestHealthAlert(unittest.TestCase):
         self.assertEqual(health["consecutive_failed_cycles"], 1)
         self.assertIn("KeyError", health["last_error"])
         messages = " ".join(str(call.args[0]) for call in mock_log.call_args_list)
-        self.assertIn("Nieoczekiwany blad", messages)
+        self.assertIn("Unexpected error", messages)
 
     def test_health_update_failure_does_not_break_cycle(self):
         with mock.patch.object(ik, "update_health_state", side_effect=OSError("disk")):
@@ -5227,7 +5234,7 @@ class TestHealthAlert(unittest.TestCase):
 
         self._run(_fetch_partial_404)
         self.notify.assert_called_once()
-        self.assertEqual(self.notify.call_args.args[0], ik.HEALTH_ALERT_EMAIL_SUBJECT)
+        self.assertEqual(self.notify.call_args.args[0], ik.health_alert_email_subject())
         self.assertTrue(ik.get_health_state()["alert_active"])
 
         for _ in range(3):
@@ -5244,7 +5251,7 @@ class TestHealthAlert(unittest.TestCase):
         })
         self._run(_fetch_partial_404)
         subject, body, telegram_text = self.notify.call_args.args
-        self.assertEqual(subject, "IKEA Okazje: monitor nie dziala poprawnie")
+        self.assertEqual(subject, "IKEA Okazje: monitor nie działa poprawnie")
         self.assertIn("Kolejne nieudane cykle: 3", body)
         self.assertIn("Ostatnie udane sprawdzenie: nigdy", body)
         self.assertIn("sklep 100: HTTP 404", body)
@@ -5282,7 +5289,7 @@ class TestHealthAlert(unittest.TestCase):
         self.notify.assert_not_called()
         self.assertEqual(ik.get_health_state()["consecutive_failed_cycles"], 2)
         self._run(_fetch_partial_404)
-        self.assertIn(ik.HEALTH_ALERT_EMAIL_SUBJECT, self._health_subjects())
+        self.assertIn(ik.health_alert_email_subject(), self._health_subjects())
 
     def test_healthy_cycle_resets_counter_before_threshold(self):
         self._run(_fetch_partial_404)
@@ -5329,7 +5336,7 @@ class TestHealthAlert(unittest.TestCase):
 
         self.assertEqual(
             self._health_subjects(),
-            [ik.ACCESS_OUTAGE_EMAIL_SUBJECT, ik.ACCESS_RECOVERY_EMAIL_SUBJECT],
+            [ik.access_outage_email_subject(), ik.access_recovery_email_subject()],
         )
         health = ik.get_health_state()
         self.assertFalse(health["alert_active"])
@@ -5357,7 +5364,7 @@ class TestHealthAlert(unittest.TestCase):
 
         for _ in range(3):
             self._run(partial_403)
-        self.assertEqual(self._health_subjects(), [ik.HEALTH_ALERT_EMAIL_SUBJECT])
+        self.assertEqual(self._health_subjects(), [ik.health_alert_email_subject()])
         self.assertIn("HTTP 403", self.notify.call_args.args[1])
 
     # --- powiadomienie o powrocie ---
@@ -5370,8 +5377,8 @@ class TestHealthAlert(unittest.TestCase):
         self._run(_fetch_ok)
         self.notify.assert_called_once()
         subject, body, telegram_text = self.notify.call_args.args
-        self.assertEqual(subject, ik.HEALTH_RECOVERY_EMAIL_SUBJECT)
-        self.assertIn("znow poprawnie", body)
+        self.assertEqual(subject, ik.health_recovery_email_subject())
+        self.assertIn("znów poprawnie", body)
         self.assertFalse(ik.get_health_state()["alert_active"])
 
         self._run(_fetch_ok)
@@ -5389,7 +5396,7 @@ class TestHealthAlert(unittest.TestCase):
         self.notify.reset_mock()
         for _ in range(3):
             self._run(_fetch_partial_404)
-        self.assertEqual(self._health_subjects(), [ik.HEALTH_ALERT_EMAIL_SUBJECT])
+        self.assertEqual(self._health_subjects(), [ik.health_alert_email_subject()])
 
     # --- calkowita porazka dostawy ---
 
@@ -5600,9 +5607,9 @@ class TestApiSchemaSanityCheck(unittest.TestCase):
             with self.assertRaises(RuntimeError) as ctx:
                 ik.fetch_store_offers("294")
         message = str(ctx.exception)
-        self.assertIn("Nieoczekiwany format odpowiedzi API", message)
-        self.assertIn("sklep 294", message)
-        self.assertIn("strona 0", message)
+        self.assertIn("Unexpected API response format", message)
+        self.assertIn("store 294", message)
+        self.assertIn("page 0", message)
         self.assertIn("'name'", message)
         self.assertIn("'items'", message)
         self.assertIn("'pole7'", message)
@@ -5629,7 +5636,7 @@ class TestApiSchemaSanityCheck(unittest.TestCase):
         with mock.patch.object(ik, "fetch_page_with_retry", side_effect=pages):
             with self.assertRaises(RuntimeError) as ctx:
                 ik.fetch_store_offers("294")
-        self.assertIn("strona 1", str(ctx.exception))
+        self.assertIn("page 1", str(ctx.exception))
 
     def test_raw_dump_written_before_schema_error(self):
         page = _api_page([{"name": "x"}], last=True)
@@ -5645,7 +5652,7 @@ class TestApiSchemaSanityCheck(unittest.TestCase):
              mock.patch.object(ik.time, "sleep"):
             content, store_errors = ik.fetch_all_offers()
         self.assertEqual(content, [])
-        self.assertIn("Nieoczekiwany format", str(store_errors["294"]))
+        self.assertIn("Unexpected API response format", str(store_errors["294"]))
 
     def _full_page(self, **kwargs):
         return _api_page([_api_product(f"u{i}") for i in range(int(ik.PAGE_SIZE))], **kwargs)
@@ -5659,7 +5666,7 @@ class TestApiSchemaSanityCheck(unittest.TestCase):
         self.assertEqual(len(content), 2 * int(ik.PAGE_SIZE))
         mock_log.assert_called_once()
         self.assertIn("MAX_PAGES", mock_log.call_args.args[0])
-        self.assertIn("sklep 294", mock_log.call_args.args[0])
+        self.assertIn("store 294", mock_log.call_args.args[0])
         self.assertTrue(mock_log.call_args.kwargs.get("to_stderr"))
 
     def test_warning_when_max_pages_reached_without_total_pages(self):
@@ -5766,7 +5773,7 @@ class TestTelegramCommandParsing(unittest.TestCase):
         save_offset.assert_called_once_with(102)
         warning = self.log.call_args.args[0]
         self.assertIn("getMe", warning)
-        self.assertIn("pomijam", warning)
+        self.assertIn("skipping", warning)
         self.assertTrue(self.log.call_args.kwargs.get("to_stderr"))
 
     def test_get_me_without_username_skips_suffixed_command(self):
@@ -5778,7 +5785,7 @@ class TestTelegramCommandParsing(unittest.TestCase):
 
     def test_failed_get_me_is_not_cached(self):
         get_me = mock.Mock(side_effect=[
-            ik.TelegramApiError("Telegram API (getMe) zwrocilo HTTP 502"),
+            ik.TelegramApiError("Telegram API (getMe) returned HTTP 502"),
             {"username": "MojBot"},
         ])
         handle_command, _, _ = self._handle(
@@ -5937,7 +5944,7 @@ class TestTelegramApiErrors(unittest.TestCase):
         with self.assertRaises(RuntimeError) as ctx:
             ik.telegram_send_message("x")
         message = str(ctx.exception)
-        self.assertIn("Blad polaczenia z Telegram API", message)
+        self.assertIn("Telegram API (sendMessage) connection error", message)
         self.assertIn("Name or service not known", message)
         self._assert_no_secret(message)
 
@@ -5982,7 +5989,7 @@ class TestTelegramApiErrors(unittest.TestCase):
         self.wait.assert_not_called()
         message = str(ctx.exception)
         self.assertIn("HTTP 429", message)
-        self.assertIn("czekac 600s", message)
+        self.assertIn("wait 600s", message)
         self.assertEqual(ctx.exception.status_code, 429)
         self.assertEqual(ctx.exception.retry_after, 600.0)
         self._assert_no_secret(message)
@@ -6018,15 +6025,15 @@ class TestTelegramApiErrors(unittest.TestCase):
         with mock.patch.object(ik, "TELEGRAM_BOT_TOKEN", token):
             masked = ik._hide_telegram_token(f"a {token} b {f'/bot{token}/x'!r}")
         self.assertNotIn("SEKRETNY", masked)
-        self.assertEqual(masked.count("[ukryte]"), 2)
+        self.assertEqual(masked.count("[hidden]"), 2)
 
     def test_unexpected_exception_is_wrapped_and_masked(self):
         self._urlopen(ValueError(f"unknown url type: bot{_TEST_BOT_TOKEN}"))
         with self.assertRaises(ik.TelegramApiError) as ctx:
             ik.telegram_send_message("x")
         message = str(ctx.exception)
-        self.assertIn("Blad wywolania Telegram API (sendMessage)", message)
-        self.assertIn("[ukryte]", message)
+        self.assertIn("Telegram API (sendMessage) call error", message)
+        self.assertIn("[hidden]", message)
         self._assert_no_secret(message)
         self.assertIsNone(ctx.exception.__cause__)
 
@@ -6081,7 +6088,7 @@ class TestTelegramApiErrors(unittest.TestCase):
         message = str(ctx.exception)
         self.assertIn("HTTP 409", message)
         self.assertIn("Conflict", message)
-        self.assertIn("druga instancja", message)
+        self.assertIn("second instance", message)
         self.assertIn("webhook", message)
         self._assert_no_secret(message)
 
@@ -6154,12 +6161,12 @@ class TestTelegramSeriesPacing(unittest.TestCase):
 
         def fail_second(send_number):
             if send_number == 2:
-                raise RuntimeError("Telegram API (sendMessage) zwrocilo HTTP 400: Bad Request")
+                raise RuntimeError("Telegram API (sendMessage) returned HTTP 400: Bad Request")
 
         with self.assertRaises(RuntimeError) as ctx:
             self._run(offers, send_side_effect=fail_second)
         message = str(ctx.exception)
-        self.assertIn(f"wyslano 1/{count}", message)
+        self.assertIn(f"sent 1/{count}", message)
         self.assertIn("#2", message)
         self.assertIn("HTTP 400", message)
 
@@ -6526,7 +6533,7 @@ class TestDaemonLongPolling(unittest.TestCase):
             self.polls.append(long_poll_seconds)
             if len(self.polls) == 2:
                 ik.SHUTDOWN_EVENT.set()
-            raise RuntimeError("Telegram API (getUpdates) zwrocilo HTTP 409: Conflict")
+            raise RuntimeError("Telegram API (getUpdates) returned HTTP 409: Conflict")
 
         messages = self._run(failing_poll)
         self.assertEqual(self.waits, [15])
@@ -6539,7 +6546,7 @@ class TestDaemonLongPolling(unittest.TestCase):
         self.assertEqual(set(self.polls), {0})
         self.assertEqual(set(self.waits), {15})
         self.assertEqual(len(self.cycles), 1)
-        self.assertIn("Telegram co 15s", messages)
+        self.assertIn("Telegram every 15s", messages)
         self.assertNotIn("long polling", messages)
 
     def test_telegram_disabled_keeps_poll_interval_wait(self):
@@ -6548,11 +6555,11 @@ class TestDaemonLongPolling(unittest.TestCase):
         self.assertEqual(self.polls, [])
         self.assertEqual(set(self.waits), {15})
         self.assertEqual(len(self.cycles), 1)
-        self.assertIn("Telegram wylaczony", messages)
+        self.assertIn("Telegram disabled", messages)
 
     def test_startup_log_mentions_long_polling(self):
         messages = self._run(self._poll_taking(lambda timeout: timeout))
-        self.assertIn("long polling do 25s", messages)
+        self.assertIn("long polling up to 25s", messages)
 
     def test_shutdown_during_long_poll_skips_due_cycle(self):
         ik.set_blocking_backoff_state(ik.BackoffState(
@@ -6569,7 +6576,7 @@ class TestDaemonLongPolling(unittest.TestCase):
         self.assertLessEqual(self.polls[0], 6)
         self.assertEqual(self.cycles, [])
         self.assertEqual(self.waits, [])
-        self.assertIn("Zatrzymywanie", messages)
+        self.assertIn("Stopping", messages)
 
 
 class TestBackoffStateFromDictHardening(unittest.TestCase):
@@ -6875,7 +6882,7 @@ class TestOffersCommand(_LastMatchesTestCase):
 
     def test_no_file(self):
         reply = ik.handle_command("/oferty", "")
-        self.assertEqual(reply, "Brak danych - jeszcze nie bylo sprawdzenia ofert.")
+        self.assertEqual(reply, "Brak danych - jeszcze nie było sprawdzenia ofert.")
 
     def test_alias_offers(self):
         self.assertEqual(ik.handle_command("/offers", ""), ik.handle_command("/oferty", ""))
@@ -6883,7 +6890,7 @@ class TestOffersCommand(_LastMatchesTestCase):
     def test_no_matches(self):
         ik.save_last_matches([], [], 1700000000.0)
         reply = ik.handle_command("/oferty", "")
-        self.assertIn("Brak dopasowan", reply)
+        self.assertIn("Brak dopasowań", reply)
         self.assertIn(ik.format_local_timestamp(1700000000.0), reply)
         self.assertIn("z chwili tego sprawdzenia", reply)
 
@@ -6900,7 +6907,7 @@ class TestOffersCommand(_LastMatchesTestCase):
         reply = ik.handle_command("/oferty", "")
         self.assertIn(f"({ik.format_local_timestamp(1700000000.0)})", reply)
         self.assertIn("z chwili tego sprawdzenia", reply)
-        self.assertIn("Ofert: 3, produktow: 2.", reply)
+        self.assertIn("Ofert: 3, produktów: 2.", reply)
         self.assertIn("<b>Stol</b>", reply)
         self.assertIn("Wroclaw | 100 PLN (z 200, rabat 50%)", reply)
         self.assertIn(
@@ -6916,14 +6923,14 @@ class TestOffersCommand(_LastMatchesTestCase):
     def test_incomplete_stores_note(self):
         ik.save_last_matches([_make_offer()], ["294", "<x>"], 1700000000.0)
         reply = ik.handle_command("/oferty", "")
-        self.assertIn("Uwaga: brak danych ze sklepow: Wroclaw (294), Sklep &lt;x&gt; (&lt;x&gt;)", reply)
+        self.assertIn("Uwaga: brak danych ze sklepów: Wroclaw (294), Sklep &lt;x&gt; (&lt;x&gt;)", reply)
         self.assertNotIn("<x>", reply)
 
     def test_incomplete_stores_note_without_matches(self):
         ik.save_last_matches([], ["294"], 1700000000.0)
         reply = ik.handle_command("/oferty", "")
-        self.assertIn("brak danych ze sklepow: Wroclaw (294)", reply)
-        self.assertIn("Brak dopasowan", reply)
+        self.assertIn("brak danych ze sklepów: Wroclaw (294)", reply)
+        self.assertIn("Brak dopasowań", reply)
 
     def test_reply_stays_under_safe_limit_and_counts_hidden_products(self):
         offers = [
@@ -6938,7 +6945,15 @@ class TestOffersCommand(_LastMatchesTestCase):
         shown = len(re.findall(r"<b>Produkt \d+</b>", reply))
         self.assertGreater(shown, 0)
         self.assertLess(shown, 100)
-        self.assertTrue(reply.endswith(f"... i jeszcze {100 - shown} produktow"))
+        hidden = 100 - shown
+        # Polska liczba mnoga: 1 produkt, 2-4 (poza 12-14) produkty, reszta produktow.
+        if hidden == 1:
+            noun = "produkt"
+        elif hidden % 10 in (2, 3, 4) and hidden % 100 not in (12, 13, 14):
+            noun = "produkty"
+        else:
+            noun = "produktów"
+        self.assertTrue(reply.endswith(f"... i jeszcze {hidden} {noun}"), reply[-80:])
         # Kolejnosc zachowana - pokazane sa pierwsze grupy.
         self.assertIn("<b>Produkt 0</b>", reply)
         self.assertIn(f"<b>Produkt {shown - 1}</b>", reply)
@@ -6976,7 +6991,7 @@ class TestOffersCommand(_LastMatchesTestCase):
                     f.write(content)
                 with mock.patch.object(ik, "log"):
                     reply = ik.handle_command("/oferty", "")
-                self.assertIn("Nie udalo sie odczytac", reply)
+                self.assertIn("Nie udało się odczytać", reply)
 
     def test_tampered_fields_are_sanitized(self):
         with open(self.last_matches_path, "w", encoding="utf-8") as f:
@@ -7009,7 +7024,7 @@ class TestStatusCheckInfo(_LastMatchesTestCase):
 
     def test_defaults_without_history(self):
         reply = ik.format_status_message()
-        self.assertIn("Ostatnie udane sprawdzenie: jeszcze nie bylo", reply)
+        self.assertIn("Ostatnie udane sprawdzenie: jeszcze nie było", reply)
         self.assertIn("Dopasowania w ostatnim sprawdzeniu: brak danych", reply)
         self.assertNotIn("Backoff", reply)
         self.assertNotIn("Alert o awarii", reply)
@@ -7059,7 +7074,7 @@ class TestStatusCheckInfo(_LastMatchesTestCase):
         ik.set_health_state(health)
         reply = ik.format_status_message()
         self.assertIn(
-            "Alert o awarii monitora aktywny. Ostatni blad: HTTP 500: &lt;html&gt;&amp;&lt;/html&gt;",
+            "Alert o awarii monitora aktywny. Ostatni błąd: HTTP 500: &lt;html&gt;&amp;&lt;/html&gt;",
             reply,
         )
         self.assertNotIn("<html>", reply)
@@ -7093,7 +7108,7 @@ class TestForcedCheckRequest(_ForcedCheckStateTestCase):
     """/sprawdz (/check): flaga tylko poza backoffem, po minimalnym odstepie
     i bez juz czekajacej prosby."""
 
-    ACCEPTED = "Sprawdzam oferty teraz, wynik przyjdzie w osobnej wiadomosci."
+    ACCEPTED = "Sprawdzam oferty teraz, wynik przyjdzie w osobnej wiadomości."
 
     def test_idle_request_sets_flag_and_replies_immediately(self):
         self.assertEqual(ik.handle_command("/sprawdz", ""), self.ACCEPTED)
@@ -7106,7 +7121,7 @@ class TestForcedCheckRequest(_ForcedCheckStateTestCase):
     def test_repeated_request_is_already_scheduled(self):
         ik.handle_command("/sprawdz", "")
         reply = ik.handle_command("/sprawdz", "")
-        self.assertIn("juz zaplanowane", reply)
+        self.assertIn("już zaplanowane", reply)
         self.assertTrue(ik.FORCE_CHECK_REQUESTED.is_set())
 
     def test_active_backoff_blocks_request(self):
@@ -7130,7 +7145,7 @@ class TestForcedCheckRequest(_ForcedCheckStateTestCase):
         ik.DYNAMIC_STATE["last_check_started_at"] = now - 100
         reply = ik.request_forced_check(now)
         self.assertFalse(ik.FORCE_CHECK_REQUESTED.is_set())
-        self.assertIn("mniej niz 5 min temu", reply)
+        self.assertIn("mniej niż 5 min temu", reply)
         self.assertIn(ik.format_local_timestamp(now + 200), reply)
 
         self.assertEqual(ik.request_forced_check(now + 200), self.ACCEPTED)
@@ -7233,37 +7248,37 @@ class TestForcedCheckSummary(_CycleTestCase):
         self.assertEqual(ik.LAST_CYCLE_SUMMARY["new_offers"], 1)
         self.assertEqual(ik.LAST_CYCLE_SUMMARY["exit_code"], 0)
         text = self._summary_text()
-        self.assertIn("Sprawdzono: 1 dopasowan, 1 nowych", text)
-        self.assertIn("powiadomienia o nowych ofertach ida osobno", text)
+        self.assertIn("Sprawdzono: 1 dopasowanie, nowych: 1", text)
+        self.assertIn("powiadomienia o nowych ofertach idą osobno", text)
         self.assertIn("/oferty", text)
         self.assertNotIn("Uwaga", text)
 
         self._run(self._fetch_product_in_200)
-        self.assertIn("Sprawdzono: 1 dopasowan, 0 nowych", self._summary_text())
+        self.assertIn("Sprawdzono: 1 dopasowanie, nowych: 0", self._summary_text())
 
     def test_summary_reset_between_cycles(self):
         self._run(self._fetch_product_in_200)
         ik.STORE_IDS = []
         self._run(_fetch_ok)
         self.assertIsNone(ik.LAST_CYCLE_SUMMARY["matches"])
-        self.assertEqual(self._summary_text(), "Sprawdzenie pominiete: brak aktywnych sklepow.")
+        self.assertEqual(self._summary_text(), "Sprawdzenie pominięte: brak aktywnych sklepów.")
 
     def test_first_run(self):
         os.remove(ik.STATE_FILE)
         self._run(self._fetch_product_in_200)
         text = self._summary_text()
-        self.assertIn("Sprawdzono: 1 dopasowan, 0 nowych", text)
+        self.assertIn("Sprawdzono: 1 dopasowanie, nowych: 0", text)
         self.assertIn("Pierwsze sprawdzenie", text)
 
     def test_partial_cycle_lists_failed_stores(self):
         self._run(_fetch_partial_404)
         text = self._summary_text()
-        self.assertIn("Sprawdzono: 0 dopasowan, 0 nowych", text)
-        self.assertIn("Uwaga: nie udalo sie pobrac sklepow: Sklep 100 (100).", text)
+        self.assertIn("Sprawdzono: 0 dopasowań, nowych: 0", text)
+        self.assertIn("Uwaga: nie udało się pobrać sklepów: Sklep 100 (100).", text)
 
     def test_all_blocked(self):
         self._run(_fetch_all_blocked)
-        self.assertIn("IKEA odrzucila zapytania (HTTP 403)", self._summary_text())
+        self.assertIn("IKEA odrzuciła zapytania (HTTP 403)", self._summary_text())
 
     def test_all_failed_shows_escaped_sanitized_error(self):
         def fetch(store_id):
@@ -7282,23 +7297,23 @@ class TestForcedCheckSummary(_CycleTestCase):
         self._run(_fetch_ok)
         self.assertEqual(
             self._summary_text(),
-            "Sprawdzenie pominiete: brak slow kluczowych i numerow artykulow.",
+            "Sprawdzenie pominięte: brak słów kluczowych i numerów artykułów.",
         )
 
     def test_channel_failure(self):
         ik.send_email.side_effect = RuntimeError("smtp down")
         self.assertEqual(self._run(self._fetch_product_in_200), 2)
         text = self._summary_text()
-        self.assertIn("Sprawdzono: 1 dopasowan, 1 nowych", text)
-        self.assertIn("Czesc powiadomien nie zostala wyslana", text)
+        self.assertIn("Sprawdzono: 1 dopasowanie, nowych: 1", text)
+        self.assertIn("Część powiadomień nie została wysłana", text)
 
     def test_seen_state_error(self):
         with open(ik.STATE_FILE, "w", encoding="utf-8") as f:
             f.write("{uszkodzony")
         self.assertEqual(self._run(self._fetch_product_in_200), 1)
         text = self._summary_text()
-        self.assertIn("Sprawdzono: 1 dopasowan, ? nowych", text)
-        self.assertIn("Blad: plik stanu (odczyt)", text)
+        self.assertIn("Sprawdzono: 1 dopasowanie, nowych: ?", text)
+        self.assertIn("Błąd: plik stanu (odczyt)", text)
 
     def test_unexpected_exception(self):
         with mock.patch.object(ik, "flatten_matching_offers", side_effect=RuntimeError("<boom>")), \
@@ -7306,7 +7321,7 @@ class TestForcedCheckSummary(_CycleTestCase):
             self.assertEqual(self._run(_fetch_ok), 1)
         self.assertEqual(
             self._summary_text(),
-            "Sprawdzenie nieudane: nieoczekiwany blad: RuntimeError: &lt;boom&gt;",
+            "Sprawdzenie nieudane: nieoczekiwany błąd: RuntimeError: &lt;boom&gt;",
         )
 
 
@@ -7369,7 +7384,7 @@ class TestForcedCheckDaemon(_ForcedCheckStateTestCase):
         self.assertFalse(ik.FORCE_CHECK_REQUESTED.is_set())
         send.assert_called_once()
         self.assertEqual(send.call_args.kwargs, {"disable_preview": True})
-        self.assertIn("Sprawdzono: 4 dopasowan, 2 nowych", send.call_args.args[0])
+        self.assertIn("Sprawdzono: 4 dopasowania, nowych: 2", send.call_args.args[0])
 
     def test_summary_failure_is_logged_and_loop_continues(self):
         send, mock_log = self._run(send_side_effect=ik.TelegramApiError("HTTP 500"))
@@ -7378,7 +7393,7 @@ class TestForcedCheckDaemon(_ForcedCheckStateTestCase):
         stderr_messages = [
             call.args[0] for call in mock_log.call_args_list if call.kwargs.get("to_stderr")
         ]
-        self.assertTrue(any("wyniku /sprawdz" in m and "HTTP 500" in m for m in stderr_messages))
+        self.assertTrue(any("/sprawdz result" in m and "HTTP 500" in m for m in stderr_messages))
 
 
 class TestForcedCheckCron(_ForcedCheckStateTestCase):
@@ -7418,7 +7433,7 @@ class TestForcedCheckCron(_ForcedCheckStateTestCase):
         self.assertEqual(len(calls), 3)
         self.assertEqual(calls[0], TestForcedCheckRequest.ACCEPTED)
         self.assertEqual(calls[1], "cycle")
-        self.assertIn("Sprawdzono: 3 dopasowan, 1 nowych", calls[2])
+        self.assertIn("Sprawdzono: 3 dopasowania, nowych: 1", calls[2])
         self.assertFalse(ik.FORCE_CHECK_REQUESTED.is_set())
 
     def test_no_request_no_summary(self):
@@ -7430,7 +7445,7 @@ class TestForcedCheckCron(_ForcedCheckStateTestCase):
     def test_request_blocked_by_min_gap_runs_regular_cycle_without_summary(self):
         ik.DYNAMIC_STATE["last_check_started_at"] = time.time() - 60
         result, calls = self._main(self._command("/sprawdz"))
-        self.assertIn("mniej niz 5 min temu", calls[0])
+        self.assertIn("mniej niż 5 min temu", calls[0])
         self.assertEqual(calls[1:], ["cycle"])
 
 
@@ -7495,7 +7510,7 @@ class TestCheckHoursWindow(unittest.TestCase):
         self._window(None)
         self.assertTrue(ik.within_check_hours(self._at(3)))
         self.assertEqual(ik.seconds_until_check_hours_open(self._at(3)), 0.0)
-        self.assertEqual(ik.format_check_hours(), "bez ograniczen")
+        self.assertEqual(ik.format_check_hours(), "bez ograniczeń")
 
     def test_day_window(self):
         self._window((8, 22))
@@ -7603,7 +7618,7 @@ class TestCheckHoursCron(unittest.TestCase):
         result, calls, messages = self._main(within=False, telegram=lambda: None)
         self.assertEqual(result, 0)
         self.assertEqual(calls, ["telegram"])
-        skip_logs = [m for m in messages if "Poza oknem" in m]
+        skip_logs = [m for m in messages if "Outside the CHECK_HOURS window" in m]
         self.assertEqual(len(skip_logs), 1)
         self.assertIn("8:00-22:00", skip_logs[0])
         self.assertIn(ik.format_local_timestamp(time.time() + 3600)[:13], skip_logs[0])
@@ -7625,7 +7640,7 @@ class TestCheckHoursCron(unittest.TestCase):
             within=False, telegram=ik.FORCE_CHECK_REQUESTED.set
         )
         self.assertEqual(calls, ["telegram", "cycle", "summary"])
-        self.assertFalse(any("Poza oknem" in m for m in messages))
+        self.assertFalse(any("Outside the CHECK_HOURS window" in m for m in messages))
 
     def test_backoff_skip_still_applies(self):
         ik.set_blocking_backoff_state(ik.BackoffState(
@@ -7698,7 +7713,7 @@ class TestCheckHoursDaemon(_ForcedCheckStateTestCase):
              mock.patch.object(ik, "log") as mock_log:
             self.assertEqual(ik.run_daemon(), 0)
         messages = [str(call.args[0]) for call in mock_log.call_args_list]
-        return [m for m in messages if "Poza oknem" in m]
+        return [m for m in messages if "Outside the CHECK_HOURS window" in m]
 
     def test_due_check_waits_for_window_with_full_long_polls(self):
         closed_logs = self._run()
@@ -7738,13 +7753,13 @@ class TestCheckHoursDaemon(_ForcedCheckStateTestCase):
              mock.patch.object(ik, "run_ikea_check_cycle", side_effect=self._cycle), \
              mock.patch.object(ik, "log") as mock_log:
             ik.run_daemon()
-        self.assertIn("okno CHECK_HOURS: 8:00-22:00", mock_log.call_args_list[0].args[0])
+        self.assertIn("CHECK_HOURS window: 8:00-22:00", mock_log.call_args_list[0].args[0])
 
 
 class TestCheckHoursStatus(unittest.TestCase):
     def test_status_shows_window(self):
         with mock.patch.object(ik, "CHECK_HOURS", None):
-            self.assertIn("Okno sprawdzania (CHECK_HOURS): bez ograniczen", ik.format_status_message())
+            self.assertIn("Okno sprawdzania (CHECK_HOURS): bez ograniczeń", ik.format_status_message())
         with mock.patch.object(ik, "CHECK_HOURS", (8, 22)), \
              mock.patch.object(ik, "within_check_hours", return_value=True):
             self.assertIn(
@@ -7755,7 +7770,7 @@ class TestCheckHoursStatus(unittest.TestCase):
              mock.patch.object(ik, "within_check_hours", return_value=False), \
              mock.patch.object(ik, "seconds_until_check_hours_open", return_value=0):
             self.assertIn(
-                "Okno sprawdzania (CHECK_HOURS): 22:00-6:00 - teraz zamkniete, otwarcie ",
+                "Okno sprawdzania (CHECK_HOURS): 22:00-6:00 - teraz zamknięte, otwarcie ",
                 ik.format_status_message(),
             )
 
@@ -7903,9 +7918,9 @@ class TestMatchWholeWords(unittest.TestCase):
         self.assertEqual(len(ik.WHOLE_WORD_TERM_PATTERNS), len(ik.NORMALIZED_TERMS))
 
     def test_status_shows_mode(self):
-        self.assertIn("Dopasowanie slow: cale slowa (MATCH_WHOLE_WORDS)", ik.format_status_message())
+        self.assertIn("Dopasowanie słów: całe słowa (MATCH_WHOLE_WORDS)", ik.format_status_message())
         with mock.patch.object(ik, "MATCH_WHOLE_WORDS", False):
-            self.assertIn("Dopasowanie slow: fragment tekstu", ik.format_status_message())
+            self.assertIn("Dopasowanie słów: fragment tekstu", ik.format_status_message())
 
     def test_startup_parsing_and_precompiled_patterns(self):
         base = "SMTP_MODE=exim\nEMAIL_TO=test@example.com\nSTORE_IDS=294\nSEARCH_TERMS=hem\n"
@@ -8348,7 +8363,7 @@ class TestStoreCatalog(_CountryTestCase):
         with mock.patch.object(ik, "new_http_session", return_value=self._session(payload=[])):
             stores, error = ik.get_store_catalog("de")
         self.assertIsNone(stores)
-        self.assertIn("pusta", error)
+        self.assertIn("is empty", error)
 
 
 class _StoreCommandsCase(_CountryTestCase):
@@ -8376,7 +8391,7 @@ class TestForeignStoreCommands(_StoreCommandsCase):
         self.save.assert_called_once()
         self.assertNotIn("Uwaga", reply)
         reply = ik.handle_command("/dodajsklep", "de 324")
-        self.assertIn("juz jest aktywny", reply)
+        self.assertIn("już jest aktywny", reply)
         self.assertEqual(ik.STORE_IDS, ["294", "de:324"])
 
     def test_store_in_country_without_online_offers_added_with_warning(self):
@@ -8413,7 +8428,7 @@ class TestForeignStoreCommands(_StoreCommandsCase):
         reply = ik.handle_command("/dodajsklep", "xx:1")
         self.assertIn("Nieznany kraj", reply)
         reply = ik.handle_command("/dodajsklep", "<b>")
-        self.assertIn("Nieprawidlowy ID", reply)
+        self.assertIn("Nieprawidłowy ID", reply)
         self.assertNotIn("<b>", reply)
         self.assertEqual(ik.STORE_IDS, ["294"])
 
@@ -8427,7 +8442,7 @@ class TestForeignStoreCommands(_StoreCommandsCase):
         ik.STORE_IDS.append("de:324")
         reply = ik.handle_command("/usunsklep", "DE 324")
         self.assertEqual(ik.STORE_IDS, ["294"])
-        self.assertIn("Usunieto", reply)
+        self.assertIn("Usunięto", reply)
 
     def test_stores_of_a_country_with_filter(self):
         self.set_catalog("de", {"324": "IKEA Berlin-Lichtenberg", "421": "IKEA Berlin-Tempelhof",
@@ -8447,7 +8462,7 @@ class TestForeignStoreCommands(_StoreCommandsCase):
     def test_stores_of_country_when_list_unavailable(self):
         with mock.patch.object(ik, "get_store_catalog", return_value=(None, "HTTP 403")):
             reply = ik.handle_command("/sklepy", "de")
-        self.assertIn("Nie udalo sie pobrac listy sklepow IKEA (DE)", reply)
+        self.assertIn("Nie udało się pobrać listy sklepów IKEA (DE)", reply)
         self.assertIn("/dodajsklep de:&lt;numer&gt;", reply)
 
     def test_long_store_list_fits_in_one_message(self):
@@ -8459,7 +8474,7 @@ class TestForeignStoreCommands(_StoreCommandsCase):
     def test_default_stores_message_mentions_other_countries(self):
         reply = ik.handle_command("/sklepy", "")
         self.assertIn("Warszawa Janki (188)", reply)
-        self.assertIn("Pelna lista z ikea.com (takze nowe sklepy): /sklepy pl", reply)
+        self.assertIn("Pełna lista z ikea.com (także nowe sklepy): /sklepy pl", reply)
         self.assertIn("/sklepy de", reply)
         self.assertIn("/dodajsklep de:324", reply)
 
@@ -8470,7 +8485,7 @@ class TestForeignStoreCommands(_StoreCommandsCase):
         with mock.patch.object(ik, "MAX_PRICE", 300), \
              mock.patch.object(ik, "MAX_PRICE_BY_CURRENCY", {"EUR": 80}):
             message = ik.format_status_message()
-        self.assertIn("Maks. cena (pozostale waluty): 300", message)
+        self.assertIn("Maks. cena (pozostałe waluty): 300", message)
         self.assertIn("Maks. cena EUR: 80", message)
 
 
@@ -8655,3 +8670,234 @@ class TestNewStoresOnBuiltinList(_StoreCommandsCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+# ---------------- JEZYK INTERFEJSU (UI_LANGUAGE) ----------------
+
+_PLURAL_SUFFIXES = {"one", "few", "many", "other"}
+
+
+def _base_key(key):
+    head, _, tail = key.rpartition(".")
+    return head if tail in _PLURAL_SUFFIXES else key
+
+
+def _template_fields(template):
+    import string
+    return {name for _, name, _, _ in string.Formatter().parse(template) if name}
+
+
+class TestUiLanguageMessages(unittest.TestCase):
+    """Tabela MESSAGES: te same klucze i pola we wszystkich jezykach, klucze
+    uzywane w kodzie istnieja, kazdy szablon sie formatuje."""
+
+    def test_languages(self):
+        self.assertEqual(ik.DEFAULT_UI_LANGUAGE, "en")
+        self.assertEqual(ik.ui_languages(), ["en", "pl"])
+        self.assertEqual(set(ik.PLURAL_RULES), set(ik.MESSAGES))
+
+    def test_same_keys_and_placeholders_in_every_language(self):
+        reference = ik.MESSAGES["en"]
+        ref_fields = {}
+        for key, template in reference.items():
+            ref_fields.setdefault(_base_key(key), set()).update(_template_fields(template))
+        for language, table in ik.MESSAGES.items():
+            with self.subTest(language=language):
+                self.assertEqual(
+                    {_base_key(k) for k in table}, {_base_key(k) for k in reference}
+                )
+                fields = {}
+                for key, template in table.items():
+                    fields.setdefault(_base_key(key), set()).update(_template_fields(template))
+                    template.format(**{name: "X" for name in _template_fields(template)})
+                self.assertEqual(fields, ref_fields)
+
+    def test_plural_keys_have_all_categories_of_their_language(self):
+        expected = {"en": {"one", "other"}, "pl": {"one", "few", "many"}}
+        for language, table in ik.MESSAGES.items():
+            plural_bases = {_base_key(k) for k in table if _base_key(k) != k}
+            for base in plural_bases:
+                with self.subTest(language=language, key=base):
+                    categories = {k.rpartition(".")[2] for k in table if _base_key(k) == base and k != base}
+                    self.assertEqual(categories, expected[language])
+
+    def test_keys_used_in_code_exist_and_no_unused_keys(self):
+        import ast
+        with open(ik.__file__, encoding="utf-8") as f:
+            tree = ast.parse(f.read())
+        used = set()
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+                and node.func.id in ("tr", "tr_n") and node.args
+                and isinstance(node.args[0], ast.Constant)
+            ):
+                used.add(node.args[0].value)
+        self.assertGreater(len(used), 100)
+        defined = {_base_key(k) for k in ik.MESSAGES["en"]}
+        self.assertEqual(used - defined, set(), "klucze bez tekstu")
+        self.assertEqual(defined - used, set(), "nieuzywane klucze")
+
+    def test_english_texts_are_ascii_and_use_english_commands(self):
+        polish_commands = re.compile(r"/(dodaj|usun|numer|usunnumer|sklepy|dodajsklep|usunsklep|oferty|sprawdz|pomoc)\b")
+        english_commands = re.compile(r"/(add|remove|number|removenumber|stores|addstore|removestore|offers|check|help)\b")
+        for key, template in ik.MESSAGES["en"].items():
+            with self.subTest(key=key):
+                self.assertTrue(template.isascii())
+                if key != "cmd.help.text":  # pomoc wymienia tez nazwy z drugiego jezyka
+                    self.assertIsNone(polish_commands.search(template))
+        for key, template in ik.MESSAGES["pl"].items():
+            with self.subTest(key=key):
+                if key != "cmd.help.text":
+                    self.assertIsNone(english_commands.search(template))
+
+
+class TestUiLanguageFunctions(unittest.TestCase):
+    def test_tr_uses_ui_language_and_falls_back_to_english(self):
+        with mock.patch.object(ik, "UI_LANGUAGE", "en"):
+            self.assertEqual(ik.tr("store.fallback_name", number="7"), "Store 7")
+        with mock.patch.object(ik, "UI_LANGUAGE", "pl"):
+            self.assertEqual(ik.tr("store.fallback_name", number="7"), "Sklep 7")
+        messages = {"en": dict(ik.MESSAGES["en"]), "pl": dict(ik.MESSAGES["pl"])}
+        del messages["pl"]["store.fallback_name"]
+        with mock.patch.object(ik, "MESSAGES", messages), mock.patch.object(ik, "UI_LANGUAGE", "pl"):
+            self.assertEqual(ik.tr("store.fallback_name", number="7"), "Store 7")
+
+    def test_tr_accepts_key_as_template_field(self):
+        messages = {"en": {"x": "{key}={value}"}, "pl": {}}
+        with mock.patch.object(ik, "MESSAGES", messages), mock.patch.object(ik, "UI_LANGUAGE", "en"):
+            self.assertEqual(ik.tr("x", key="a", value="b"), "a=b")
+
+    def test_polish_plural_categories(self):
+        expected = {1: "one", 2: "few", 4: "few", 5: "many", 11: "many", 12: "many",
+                    14: "many", 21: "many", 22: "few", 0: "many", 112: "many", 124: "few"}
+        for n, category in expected.items():
+            with self.subTest(n=n):
+                self.assertEqual(ik.PLURAL_RULES["pl"](n), category)
+        self.assertEqual(ik.PLURAL_RULES["en"](1), "one")
+        self.assertEqual(ik.PLURAL_RULES["en"](0), "other")
+
+    def test_tr_n_picks_form(self):
+        messages = {
+            "en": {"k.one": "{n} offer", "k.other": "{n} offers"},
+            "pl": {"k.one": "{n} oferta", "k.few": "{n} oferty", "k.many": "{n} ofert"},
+        }
+        with mock.patch.object(ik, "MESSAGES", messages):
+            with mock.patch.object(ik, "UI_LANGUAGE", "pl"):
+                self.assertEqual(
+                    [ik.tr_n("k", n) for n in (1, 3, 5, 22)],
+                    ["1 oferta", "3 oferty", "5 ofert", "22 oferty"],
+                )
+            with mock.patch.object(ik, "UI_LANGUAGE", "en"):
+                self.assertEqual([ik.tr_n("k", n) for n in (1, 3)], ["1 offer", "3 offers"])
+
+    def test_parse_ui_language(self):
+        self.assertEqual(ik.parse_ui_language(None), "en")
+        self.assertEqual(ik.parse_ui_language(" "), "en")
+        self.assertEqual(ik.parse_ui_language(" PL "), "pl")
+        with mock.patch.object(ik, "UI_LANGUAGE", "en"):
+            with self.assertRaises(ik.ConfigError) as ctx:
+                ik.parse_ui_language("de")
+        self.assertIn("UI_LANGUAGE", str(ctx.exception))
+        self.assertIn("en, pl", str(ctx.exception))
+
+
+class TestUiLanguageCommands(_StoreCommandsCase):
+    """Bot po angielsku (domyslnie) i po polsku; komendy dzialaja w obu jezykach."""
+
+    def test_english_help_lists_english_commands(self):
+        with mock.patch.object(ik, "UI_LANGUAGE", "en"):
+            reply = ik.handle_command("/help", "")
+        self.assertIn("<b>Commands:</b>", reply)
+        self.assertIn("/addstore &lt;ID&gt;", reply)
+        self.assertIn("/removenumber", reply)
+        self.assertNotIn("/dodajsklep", reply)
+        self.assertIn("Polish command names", reply)
+
+    def test_polish_help_lists_polish_commands(self):
+        with mock.patch.object(ik, "UI_LANGUAGE", "pl"):
+            reply = ik.handle_command("/pomoc", "")
+        self.assertIn("/dodajsklep &lt;ID&gt;", reply)
+        self.assertIn("Działają też angielskie nazwy komend", reply)
+
+    def test_polish_command_name_gets_reply_in_ui_language(self):
+        self.set_catalog("de", {"324": "IKEA Berlin-Lichtenberg"})
+        with mock.patch.object(ik, "UI_LANGUAGE", "en"):
+            reply = ik.handle_command("/dodajsklep", "de:324")
+        self.assertEqual(reply, "Added store Berlin-Lichtenberg (DE) (de:324) to monitoring.")
+        self.assertEqual(ik.STORE_IDS, ["294", "de:324"])
+
+    def test_english_warning_for_country_without_online_offers(self):
+        self.set_catalog("ee", {"648": "IKEA Tallinn"})
+        with mock.patch.object(ik, "UI_LANGUAGE", "en"):
+            reply = ik.handle_command("/addstore", "ee:648")
+        self.assertIn("Added store", reply)
+        self.assertIn(ik.CIRCULAR_ONLINE_CHECKED_AT, reply)
+        self.assertTrue(reply.isascii())
+
+    def test_unknown_command_in_english(self):
+        with mock.patch.object(ik, "UI_LANGUAGE", "en"):
+            reply = ik.handle_command("/nieznana", "")
+        self.assertTrue(reply.isascii())
+        self.assertIn("/help", reply)
+
+
+class TestUiLanguageNumberAliases(unittest.TestCase):
+    def setUp(self):
+        patches = [
+            mock.patch.object(ik, "SEARCH_ARTICLE_NUMBERS", []),
+            mock.patch.object(ik, "DYNAMIC_STATE", {"search_article_numbers": []}),
+            mock.patch.object(ik, "save_dynamic_state"),
+            mock.patch.object(ik, "UI_LANGUAGE", "en"),
+        ]
+        for patcher in patches:
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def test_number_and_removenumber(self):
+        reply = ik.handle_command("/number", "905.574.19")
+        self.assertIn("90557419", reply)
+        self.assertEqual(ik.SEARCH_ARTICLE_NUMBERS, ["90557419"])
+        ik.handle_command("/removenumber", "90557419")
+        self.assertEqual(ik.SEARCH_ARTICLE_NUMBERS, [])
+
+
+class TestUiLanguageAtStartup(unittest.TestCase):
+    BASE_ENV = "SMTP_MODE=exim\nEMAIL_TO=test@example.com\n"
+
+    def _run(self, env_contents, ui_language=None):
+        home_dir = _make_isolated_home(self.BASE_ENV + env_contents, ui_language=ui_language)
+        return _run_python_code(
+            "import ikea_okazje as ik\nik.initialize_runtime()\n"
+            "print('LANG=' + ik.UI_LANGUAGE)\n",
+            home_dir,
+        )
+
+    def test_default_is_english_with_hint_in_log(self):
+        result = self._run("")
+        self.assertEqual(result.returncode, 0, msg=result.stderr)
+        self.assertIn("LANG=en", result.stdout)
+        self.assertIn("UI_LANGUAGE is not set", result.stdout)
+        self.assertIn("UI_LANGUAGE=pl", result.stdout)
+
+    def test_explicit_language_without_hint(self):
+        for language in ("pl", "en"):
+            with self.subTest(language=language):
+                result = self._run("", ui_language=language)
+                self.assertEqual(result.returncode, 0, msg=result.stderr)
+                self.assertIn(f"LANG={language}", result.stdout)
+                self.assertNotIn("UI_LANGUAGE is not set", result.stdout)
+
+    def test_invalid_language_is_config_error(self):
+        home_dir = _make_isolated_home(self.BASE_ENV + "UI_LANGUAGE=de\n")
+        result = _run_python_code("import ikea_okazje as ik\nraise SystemExit(ik.main())\n", home_dir)
+        self.assertEqual(result.returncode, ik.EXIT_CONFIG_ERROR, msg=result.stderr)
+        self.assertIn("Invalid UI_LANGUAGE", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+
+    def test_config_errors_follow_ui_language(self):
+        english = self._run("RUN_MODE=systemd\n")
+        polish = self._run("RUN_MODE=systemd\n", ui_language="pl")
+        self.assertNotEqual(english.returncode, 0)
+        self.assertIn("Invalid RUN_MODE", english.stderr)
+        self.assertIn("Nieprawidłowe RUN_MODE", polish.stderr)

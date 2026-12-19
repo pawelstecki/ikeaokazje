@@ -1,6 +1,8 @@
 # ikeaokazje - szczegóły dla zaawansowanych
 
-Szybki start jest w [README](../README.md). Tutaj są wszystkie
+[English](advanced.md) | **Polski**
+
+Szybki start jest w [README](../README.pl.md). Tutaj są wszystkie
 ustawienia, sposoby uruchamiania (cron, systemd, Windows), zachowanie
 przy blokadzie IKEA i diagnozowanie problemów.
 
@@ -38,9 +40,12 @@ Zalecany Python 3.10+ (testowany w CI na 3.10, 3.12 i 3.13): aktualny
 
 ## Konfiguracja
 
+Polski przykład ustawień to `.env.example.pl` (wersja angielska:
+`.env.example`).
+
 ```
 mkdir -p ~/.config
-cp .env.example ~/.config/ikea-okazje.env
+cp .env.example.pl ~/.config/ikea-okazje.env
 chmod 600 ~/.config/ikea-okazje.env
 nano ~/.config/ikea-okazje.env
 ```
@@ -48,10 +53,11 @@ nano ~/.config/ikea-okazje.env
 `ikea_okazje.py` możesz spokojnie aktualizować z GitHuba (`git pull`) -
 ten plik `.env` żyje poza repo i nigdy nie jest nadpisywany.
 
-Pola `.env` (pełny opis i przykłady w `.env.example`):
+Pola `.env` (pełny opis i przykłady w `.env.example.pl`):
 
 | Pole | Opis | Domyślnie |
 |---|---|---|
+| `UI_LANGUAGE` | język odpowiedzi bota, powiadomień i błędów konfiguracji: `en` albo `pl`. Logi są zawsze po angielsku. Bez wpisu skrypt działa po angielsku i przypomina o tym w logu | `en` |
 | `SMTP_MODE` | `gmail`, `local587`, `exim` albo `disabled` | `gmail` |
 | `SMTP_USER`, `SMTP_PASS` | login/hasło SMTP - wymagane dla `gmail`/`local587`, nieużywane dla `exim` (brak autentykacji) | - |
 | `EMAIL_TO` | odbiorca - wymagany, gdy e-mail jest włączony. Jeśli nie podasz `EMAIL_TO`, w trybach `gmail`/`local587` skrypt użyje `SMTP_USER`; w trybie `exim` `EMAIL_TO` trzeba podać jawnie | - |
@@ -99,7 +105,7 @@ Wymagany jest **przynajmniej jeden w pełni skonfigurowany kanał
 powiadomień** - e-mail albo Telegram, może być tylko jeden z nich. Brak
 kompletnej konfiguracji obu kończy start skryptu czytelnym błędem z listą
 brakujących pól. Szczegóły trybów SMTP i wymogi Telegrama (oba pola albo
-żadne) - patrz komentarze w `.env.example`.
+żadne) - patrz komentarze w `.env.example.pl`.
 
 **`SEARCH_TERMS`/`SEARCH_ARTICLE_NUMBERS`/`STORE_IDS` działają tylko przy
 pierwszym uruchomieniu** - zasiewają plik `~/.ikea_okazje_dynamic.json`,
@@ -276,6 +282,11 @@ zgłoś issue z wpisem z logu i plikiem `~/.ikea_okazje_last_raw.json`.
 Po `git pull` uruchom skrypt raz ręcznie (patrz "Ręczne uruchomienie")
 i sprawdź, czy startuje bez błędu. Co się zmieniło:
 
+- **Język bota i powiadomień (`UI_LANGUAGE`).** Domyślnie skrypt działa
+  teraz po angielsku. Żeby zostać przy polskim, dopisz do
+  `~/.config/ikea-okazje.env` linię `UI_LANGUAGE=pl`. Polskie teksty mają
+  teraz polskie znaki. Logi (`journalctl`, cron) są zawsze po angielsku.
+  Komendy działają po polsku i po angielsku (`/dodaj` i `/add` itd.).
 - **Sklepy z innych krajów** (`de:324`, `/sklepy de`), `COUNTRY`,
   `COUNTRY_LANGUAGES` i `MAX_PRICE_<WALUTA>` - patrz "Sklepy w innych
   krajach". Dotychczasowa konfiguracja działa bez zmian: numery bez
@@ -318,7 +329,7 @@ i sprawdź, czy startuje bez błędu. Co się zmieniło:
 - **Nowy plik stanu** `~/.ikea_okazje_last_matches.json` (dla `/oferty`);
   istniejące pliki stanu są uzupełniane automatycznie.
 - **Plik usługi systemd:** `ExecStart=` wskazuje teraz
-  `/home/TWOJ_UZYTKOWNIK/ikeaokazje/ikea_okazje.py` (katalog repo),
+  `/home/YOUR_USER/ikeaokazje/ikea_okazje.py` (katalog repo),
   doszły m.in. `RestartPreventExitStatus=75 78` i `TimeoutStopSec=180`.
   Skopiuj plik ponownie (patrz "systemd"), popraw użytkownika i ścieżki,
   potem `sudo systemctl daemon-reload` i `sudo systemctl restart ikea-okazje`.
@@ -339,8 +350,8 @@ blokada jest zajęta, ta kopia procesu po prostu wychodzi, więc cykle
 nigdy się nie kolejkują i dwie kopie nigdy nie działają naraz.
 
 Przykłady poniżej zakładają repozytorium sklonowane do
-`/home/TWOJ_UZYTKOWNIK/ikeaokazje` i plik blokady
-`/home/TWOJ_UZYTKOWNIK/.ikea_okazje.lock` - podmień obie ścieżki na
+`/home/YOUR_USER/ikeaokazje` i plik blokady
+`/home/YOUR_USER/.ikea_okazje.lock` - podmień obie ścieżki na
 swoje rzeczywiste (skrypt nie musi leżeć bezpośrednio w katalogu
 domowym), ale użyj **tych samych** we wszystkich trzech miejscach
 (cron, systemd, ręczne uruchomienie).
@@ -362,7 +373,7 @@ crontab -e
 ```
 
 ```
-*/30 * * * * /usr/bin/flock -n /home/TWOJ_UZYTKOWNIK/.ikea_okazje.lock /usr/bin/python3 /home/TWOJ_UZYTKOWNIK/ikeaokazje/ikea_okazje.py >> /home/TWOJ_UZYTKOWNIK/ikea_okazje.log 2>&1
+*/30 * * * * /usr/bin/flock -n /home/YOUR_USER/.ikea_okazje.lock /usr/bin/python3 /home/YOUR_USER/ikeaokazje/ikea_okazje.py >> /home/YOUR_USER/ikea_okazje.log 2>&1
 ```
 
 Prostsze, ale reakcja na komendy Telegrama i nowe oferty ograniczona do
@@ -390,9 +401,9 @@ Jeśli zapomnisz o tym wpisie, skrypt pod systemd wykona jedno przejście
 "cron" i wyjdzie ze statusem 0 - systemd może to uznać za normalne
 zakończenie i nie zrestartować usługi (dostaniesz ostrzeżenie w logach).
 
-Instalacja (w pliku usługi podmień `TWOJ_UZYTKOWNIK` na swojego
+Instalacja (w pliku usługi podmień `YOUR_USER` na swojego
 użytkownika; jeśli repo jest sklonowane gdzie indziej niż
-`/home/TWOJ_UZYTKOWNIK/ikeaokazje`, popraw też ścieżki w `ExecStart=`):
+`/home/YOUR_USER/ikeaokazje`, popraw też ścieżki w `ExecStart=`):
 
 ```
 sudo cp ikea-okazje.service /etc/systemd/system/
@@ -454,8 +465,8 @@ Samo `python3 ikea_okazje.py` nie przechodzi przez `flock` i może
 kolidować z cronem/systemd. Użyj tej samej blokady:
 
 ```
-/usr/bin/flock -n /home/TWOJ_UZYTKOWNIK/.ikea_okazje.lock \
-  /usr/bin/python3 /home/TWOJ_UZYTKOWNIK/ikeaokazje/ikea_okazje.py
+/usr/bin/flock -n /home/YOUR_USER/.ikea_okazje.lock \
+  /usr/bin/python3 /home/YOUR_USER/ikeaokazje/ikea_okazje.py
 ```
 
 ## Windows: Harmonogram zadań albo WSL
@@ -490,21 +501,21 @@ py -3 -m venv .venv
 .venv\Scripts\python.exe -m pip install -r requirements.txt
 
 New-Item -ItemType Directory -Force "$HOME\.config" | Out-Null
-Copy-Item .env.example "$HOME\.config\ikea-okazje.env"
+Copy-Item .env.example.pl "$HOME\.config\ikea-okazje.env"
 notepad "$HOME\.config\ikea-okazje.env"
 ```
 
 Plik konfiguracji jest w tym samym miejscu co na Linuksie, tylko
-względem katalogu profilu: `C:\Users\TWOJ_UZYTKOWNIK\.config\ikea-okazje.env`.
+względem katalogu profilu: `C:\Users\YOUR_USER\.config\ikea-okazje.env`.
 Pliki stanu (`.ikea_okazje_*.json`) też trafiają do
-`C:\Users\TWOJ_UZYTKOWNIK`. `chmod 600` na Windowsie nie istnieje
+`C:\Users\YOUR_USER`. `chmod 600` na Windowsie nie istnieje
 i skrypt go nie sprawdza: katalog profilu domyślnie jest dostępny tylko
 dla Ciebie i administratorów. W `.env` zostaw `RUN_MODE=cron` (domyślny).
 Notatnik może zapisać plik jako UTF-8 z BOM - skrypt to obsługuje.
 
 `windows\ikea-okazje.cmd` uruchamia skrypt Pythonem z `.venv` w repo
 (bez `.venv` - przez `py -3`) i dopisuje całe wyjście do
-`C:\Users\TWOJ_UZYTKOWNIK\ikea_okazje.log`, bo Harmonogram zadań nie
+`C:\Users\YOUR_USER\ikea_okazje.log`, bo Harmonogram zadań nie
 zapisuje wyjścia programów. Inny interpreter albo plik logu ustawisz
 zmiennymi `IKEA_OKAZJE_PYTHON` i `IKEA_OKAZJE_LOG` (opis na początku
 pliku `.cmd`). Pierwszy test:
@@ -575,7 +586,7 @@ działa.
 To samo w GUI (`taskschd.msc`): "Utwórz zadanie...", karta "Wyzwalacze" -
 "Jednorazowo", "Powtarzaj zadanie co: 30 minut" na czas
 nieokreślony; "Akcje" - program `cmd.exe`, argumenty
-`/c "C:\Users\TWOJ_UZYTKOWNIK\ikeaokazje\windows\ikea-okazje.cmd"`;
+`/c "C:\Users\YOUR_USER\ikeaokazje\windows\ikea-okazje.cmd"`;
 "Warunki" - "Uruchom tylko wtedy, gdy jest dostępne połączenie sieciowe",
 odznacz "Uruchom zadanie tylko wtedy, gdy komputer jest zasilany
 z sieci"; "Ustawienia" - "Uruchom zadanie jak najszybciej po pominięciu
@@ -614,7 +625,7 @@ cd ikeaokazje
 python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
 mkdir -p ~/.config
-cp .env.example ~/.config/ikea-okazje.env
+cp .env.example.pl ~/.config/ikea-okazje.env
 chmod 600 ~/.config/ikea-okazje.env
 nano ~/.config/ikea-okazje.env
 ```
@@ -640,7 +651,7 @@ sprawdzisz przez `wsl -l -v`, a ścieżkę katalogu domowego WSL przez
 
 ```powershell
 $distro = "Ubuntu"
-$script = "/home/TWOJ_UZYTKOWNIK/ikeaokazje/windows/ikea-okazje-wsl.sh"
+$script = "/home/YOUR_USER/ikeaokazje/windows/ikea-okazje-wsl.sh"
 $action = New-ScheduledTaskAction -Execute "wsl.exe" `
     -Argument "-d $distro --exec $script"
 $trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) `
@@ -724,18 +735,22 @@ Wiadomości e-mail używają analogicznego grupowania.
 ### Komendy Telegrama
 
 ```
-/dodaj <słowo>       - dodaj słowo kluczowe
-/usun <słowo>        - usuń słowo kluczowe
-/numer <nr>          - dodaj numer artykułu (kropki/spacje są ignorowane)
-/usunnumer <nr>      - usuń numer artykułu
-/sklepy [kraj] [miasto] - pokaż aktywne i dostępne sklepy (np. /sklepy de)
-/dodajsklep <ID>     - dodaj sklep do monitoringu (z innego kraju: de:324)
-/usunsklep <ID>      - usuń sklep z monitoringu
-/status              - sklepy/słowa/numery/filtry i stan sprawdzania
-/oferty              - dopasowania z ostatniego sprawdzenia
-/sprawdz             - sprawdź oferty teraz (najczęściej co 5 min)
-/pomoc               - lista komend
+/dodaj <słowo>           /add           - dodaj słowo kluczowe
+/usun <słowo>            /remove        - usuń słowo kluczowe
+/numer <nr>              /number        - dodaj numer artykułu (kropki/spacje są ignorowane)
+/usunnumer <nr>          /removenumber  - usuń numer artykułu
+/sklepy [kraj] [miasto]  /stores        - pokaż aktywne i dostępne sklepy (np. /sklepy de)
+/dodajsklep <ID>         /addstore      - dodaj sklep do monitoringu (z innego kraju: de:324)
+/usunsklep <ID>          /removestore   - usuń sklep z monitoringu
+/status                  /status        - sklepy/słowa/numery/filtry i stan sprawdzania
+/oferty                  /offers        - dopasowania z ostatniego sprawdzenia
+/sprawdz                 /check         - sprawdź oferty teraz (najczęściej co 5 min)
+/pomoc                   /help          - lista komend
 ```
+
+Polska i angielska nazwa komendy działają tak samo, niezależnie od
+`UI_LANGUAGE`. Od `UI_LANGUAGE` zależy język odpowiedzi i to, które
+nazwy pokazuje `/pomoc`.
 
 `/status` poza sklepami, słowami i filtrami pokazuje czas ostatniego
 udanego sprawdzenia, liczbę dopasowań z ostatniego sprawdzenia, aktywny
@@ -750,7 +765,7 @@ odpowiada słowom kluczowym i numerom z chwili tamtego sprawdzenia - po
 `/dodaj` albo `/usun` zmieni się dopiero po kolejnym. Jeśli któryś sklep
 wtedy nie odpowiedział, odpowiedź o tym uprzedza. Wszystko mieści się
 w jednej wiadomości: produkty, które się nie zmieszczą, są tylko
-policzone („... i jeszcze N produktow”), a przy produkcie z wieloma
+policzone („... i jeszcze N produktów”), a przy produkcie z wieloma
 sztukami widać najwyżej 10 linków.
 
 `/sprawdz` (albo `/check`) sprawdza oferty od razu, bez czekania na
@@ -883,7 +898,7 @@ powiadomienie o odzyskaniu. Błąd wysyłki powiadomienia o ofercie nie psuje
 cyklu (taki alert i tak by nie doszedł; błąd jest w logu).
 
 Po `HEALTH_ALERT_AFTER_CYCLES` (domyślnie 3) nieudanych cyklach z rzędu
-skrypt wysyła **jeden** alert "IKEA Okazje: monitor nie dziala
+skrypt wysyła **jeden** alert "IKEA Okazje: monitor nie działa
 poprawnie" tymi samymi kanałami co oferty: liczbę nieudanych cykli, czas
 ostatniego udanego sprawdzenia, ostatni błąd i podpowiedź, gdzie szukać
 logów. Kolejne nieudane cykle nic nie wysyłają. Pierwszy w pełni udany
@@ -896,27 +911,27 @@ powtarza alertu.
 
 ## Diagnozowanie problemów
 
-**Dostałeś alert "monitor nie dziala poprawnie".** Zobacz ostatni błąd
+**Dostałeś alert "monitor nie działa poprawnie".** Zobacz ostatni błąd
 w treści alertu i pełne logi: `journalctl -u ikea-okazje` (systemd) albo
 plik logu z crona (np. `~/ikea_okazje.log`). Najczęstsze przyczyny są
 opisane niżej. Ostatni błąd i licznik są też w kluczu `"health"`
 w `~/.ikea_okazje_dynamic.json`.
 
-**`Nieoczekiwany format odpowiedzi API`.** IKEA zmieniła format
+**`Unexpected API response format`.** IKEA zmieniła format
 odpowiedzi (np. nazwy pól) - skrypt celowo traktuje to jako błąd, zamiast
 po cichu nie znajdować żadnych ofert. Surowa odpowiedź pierwszej strony
 jest w `~/.ikea_okazje_last_raw.json`; potrzebna jest aktualizacja
 skryptu.
 
-**`Blad odczytu pliku stanu`.** Plik `~/.ikea_okazje_seen_offers.json`
+**`State file read error`.** Plik `~/.ikea_okazje_seen_offers.json`
 jest uszkodzony. Popraw go albo usuń - po usunięciu następny cykl
 zapisze aktualne oferty jako znane bez wysyłania powiadomień (jak przy
 pierwszym uruchomieniu, chyba że `ALERT_EXISTING_ON_FIRST_RUN=true`).
 
-**`osiagnieto limit MAX_PAGES`.** Sklep ma więcej stron ofert niż limit
+**`reached the MAX_PAGES=20 page limit`.** Sklep ma więcej stron ofert niż limit
 `MAX_PAGES` w kodzie - wyniki z dalszych stron są pomijane.
 
-**`Blad konfiguracji` (kod wyjścia 78).** Skrypt nie wystartował przez
+**`Configuration error` (kod wyjścia 78).** Skrypt nie wystartował przez
 błąd w `~/.config/ikea-okazje.env` - komunikat podaje pole albo numer
 linii. W cronie widać go w logu albo mailu z crona, pod systemd
 w `journalctl -u ikea-okazje` (usługa jest wtedy w stanie `failed`). Po
@@ -944,7 +959,7 @@ Telegram wymaga, żeby rozmowę zaczynał człowiek. Błąd w logu zawiera kod
 HTTP i opis od Telegrama (np. `HTTP 400: Bad Request: chat not found`),
 bez tokenu bota.
 
-**`Telegram API (getUpdates) zwrocilo HTTP 409`.** Telegram oddaje
+**`Telegram API (getUpdates) returned HTTP 409`.** Telegram oddaje
 komendy tylko jednemu odbiorcy. Zwykle działa druga kopia skryptu z tym
 samym botem (cron i systemd naraz, ręczne uruchomienie bez `flock`, inny
 serwer) albo bot ma ustawiony webhook - usuń go, otwierając
@@ -953,16 +968,17 @@ serwer) albo bot ma ustawiony webhook - usuń go, otwierając
 **Komendy Telegrama nie działają.** Sprawdź, czy piszesz z konta o
 `chat_id` z `.env`. W trybie `cron` komenda zadziała przy następnym
 przebiegu skryptu. Komenda z `@nazwą` działa tylko z nazwą tego bota;
-gdy w logu jest `nie udalo sie ustalic nazwy bota (getMe)`, wyślij ją
+gdy w logu jest `could not determine the bot username (getMe)`, wyślij ją
 ponownie albo bez `@nazwy`.
 
 **Brak linku do rezerwacji.** Sklep nie jest w `KNOWN_STORES` - dodaj go
 w `STORE_URL_SLUGS` albo sprawdź `/sklepy` w Telegramie. Dla sklepów
 spoza wbudowanej listy link pojawi się po pierwszym cyklu, w którym sklep
-ma oferty - patrz "Sklepy w innych krajach". Wpis `Nie udalo sie poznac
-adresu sklepu` w logu znaczy, że skrypt spróbuje w kolejnym cyklu.
+ma oferty - patrz "Sklepy w innych krajach". Wpis `Failed to learn the address of store`
+w logu znaczy, że skrypt spróbuje w kolejnym cyklu.
 
-**`Nie udalo sie pobrac listy sklepow IKEA`.** Lista sklepów kraju
+**`Nie udało się pobrać listy sklepów IKEA`** (odpowiedź bota; w logu
+`Failed to fetch the store list`). Lista sklepów kraju
 z ikea.com jest niedostępna (blokada, zmiana adresu, kraj bez tej listy).
 Sklep dodasz i tak po numerze (`/dodajsklep de:324`), a numer znajdziesz
 na stronie IKEA danego kraju.
